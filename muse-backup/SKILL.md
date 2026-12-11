@@ -12,7 +12,7 @@ description: >-
 license: MIT
 metadata:
   author: ccches
-  version: "1.5.0"
+  version: "1.6.0"
   compatibility: "Meta Muse Secure VM (dual-layer /home/hatch + workspace/ & flat layouts), Python 3.8+ stdlib only"
 ---
 
@@ -99,7 +99,14 @@ To raise semantic recovery on a fresh Muse from ~75% to 85–90%, compile a conc
 - **Active To-Do Snapshot**: current open tasks pulled from live task trackers / Space DB.
 - **OAuth & Credential Rebuild Checklist (Names Only)**: connected OAuth integrations and required login/env var names to re-enter after migration (never secret values).
 
-`backup_muse.py` automatically secret-scans `HANDOVER.md`, embeds it at the snapshot root, and records its SHA-256 in `MANIFEST.json`.
+`backup_muse.py` automatically validates `HANDOVER.md` completeness (rejecting empty/stub files with exit code 4 and warning if any of the 6 sections or template placeholders are missing), secret-scans it, embeds it at the snapshot root, and records its SHA-256 in `MANIFEST.json`. Pass `--require-handover` to enforce a validated handover sheet before execution.
+
+### Handling Verified False Positives in `strict` Mode
+
+If `--secret-mode strict` aborts on verified synthetic examples (such as regex specification tables or test docs), inspect the masked context snippet in the abort report first (never downgrade blindly to `redact` without verifying). For confirmed false positives, choose one of three auditable exemptions (all logged under `security.exempted_findings` without raw values):
+- **Inline comment**: append `<!-- muse-backup: allow-secret -->` (or `# muse-backup: allow-secret`) on the example line.
+- **Persistent allowlist**: create `<muse-root>/.muse-backup-allowlist.json` (see [assets/secret-allowlist.example.json](./assets/secret-allowlist.example.json)) or pass `--secret-allowlist <path>`.
+- **One-off CLI exemption**: pass `--allow-secret-path "your_files/secret-scanner-spec.md"`.
 
 ### Step 3: Execute Approved Backup
 

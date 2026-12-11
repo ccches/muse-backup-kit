@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """Create a secret-safe, SHA-256 verified, self-contained snapshot of a Meta Muse workspace.
 
-Safety-first defaults (v1.5):
+Safety-first defaults (v1.6):
 - Scope defaults to --profile core (core_identity, memory, goals, user_files, skills,
-  connectors, automations, configs). Opt-in zones (derived_memory, spaces_code, spaces_data,
-  user_data, media, avatars, research, workspace_files) are skipped unless opted in.
+  connectors, automations, configs). Opt-in zones are skipped unless explicitly included.
 - Execution defaults to DRY-RUN (approval gate): no files are written until --execute is passed.
 - Refuses empty (0-file) backups by default (exit code 3 unless --allow-empty).
 - Prevents same-second .zip / .tar.gz overwrite via automatic -01/-02 suffixes, and refuses to
   overwrite existing non-empty --format dir targets without --overwrite-dir + MANIFEST.json.
-- Text + binary byte-level secret scanning (Bearer, JWT, URL credentials, Cookie/Session, bare
-  token/secret, short passwords >=8 chars, Chinese 密码/密钥/令牌, plus cloud/AI/VCS tokens).
-- Bundles tools/restore_muse.py into every snapshot for offline self-contained restore, and
-  supports optional --handover HANDOVER.md (secret-scanned & SHA-256 verified).
+- Text + binary byte-level secret scanning (Bearer, JWT, URL credentials, Cookie/Session
+  including bare 'Cookie: session=<val>', bare token/secret, short passwords >=8 chars,
+  Chinese 密码/密钥/令牌, plus cloud/AI/VCS tokens) with span deduplication (no double-counting).
+- Auditable secret exemptions for verified false positives: inline 'muse-backup: allow-secret'
+  markers, .muse-backup-allowlist.json / --secret-allowlist, and --allow-secret-path.
+- Bundles tools/restore_muse.py for offline self-contained restore, and validates optional
+  --handover HANDOVER.md completeness (rejects empty stubs, checks 6 semantic sections).
 
 Zero external dependencies (Python 3.8+ stdlib only).
 """
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import fnmatch
 import hashlib
 import io
 import json
@@ -30,7 +33,7 @@ import sys
 import tarfile
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -45,10 +48,12 @@ from discover_muse import (  # noqa: E402
 )
 from inventory_runtime import build_state_inventory  # noqa: E402
 
-SCHEMA_VERSION = "1.5.0"
+SCHEMA_VERSION = "1.6.0"
 REPO_URL = "https://github.com/ccches/muse-backup-kit"
+INLINE_EXEMPT_MARKER = re.compile(r"(?i)muse-backup\s*:\s*allow-secret\b")
 
 # Ordered text secret detection rules: (rule_name, regex, group_index_to_redact)
+# More specific rules come first; overlapping spans matched by earlier rules are deduplicated.
 SECRET_PATTERNS: List[Tuple[str, re.Pattern[str], int]] = [
     (
         "PRIVATE_KEY_BLOCK",
@@ -89,14 +94,14 @@ SECRET_PATTERNS: List[Tuple[str, re.Pattern[str], int]] = [
     (
         "COOKIE_SESSION",
         re.compile(
-            r"""(?i)\b(?:set-cookie|cookie)\s*[:=]\s*["']?([^\r\n"']{10,}(?:session|sid|sessid|token|auth|jwt|csrf|connect\.sid)[^\r\n"']*)"""
+            r"""(?i)\b(?:set-cookie|cookie)\s*[:=]\s*["']?([^\r\n"']*(?:session|session[_-]?id|sid|sessid|token|auth|jwt|csrf|connect\.sid)\s*=\s*[A-Za-z0-9_\-./+=%]{8,}[^\r\n"']*)"""
         ),
         1,
     ),
     (
         "SESSION_COOKIE_KV",
         re.compile(
-            r"""(?i)\b(?:session[_-]?id|sessid|connect\.sid|auth[_-]?session|csrftoken|session_token|sid)\s*=\s*["']?([A-Za-z0-9_\-./+=%]{10,})["']?"""
+            r"""(?i)\b(?:session|session[_-]?id|sessid|connect\.sid|auth[_-]?session|csrftoken|session_token|sid)\s*=\s*["']?([A-Za-z0-9_\-./+=%]{8,})["']?"""
         ),
         1,
     ),
@@ -121,10 +126,7 @@ SECRET_PATTERNS: List[Tuple[str, re.Pattern[str], int]] = [
 
 # Byte-level patterns for scanning binary / non-UTF-8 files so embedded secrets never slip through
 BINARY_SECRET_PATTERNS: List[Tuple[str, re.Pattern[bytes]]] = [
-    (
-        "BINARY_PRIVATE_KEY_BLOCK",
-        re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-    ),
+    ("BINARY_PRIVATE_KEY_BLOCK", re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("BINARY_GITHUB_TOKEN", re.compile(rb"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}")),
     ("BINARY_GITHUB_PAT", re.compile(rb"github_pat_[A-Za-z0-9_]{20,}")),
     ("BINARY_ANTHROPIC_KEY", re.compile(rb"sk-ant-[A-Za-z0-9_-]{20,}")),
@@ -139,6 +141,12 @@ BINARY_SECRET_PATTERNS: List[Tuple[str, re.Pattern[bytes]]] = [
     (
         "BINARY_URL_CREDENTIAL",
         re.compile(rb"[a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^/\s:@]{1,64}:[^/\s@]{6,128}@[^\s\"'<>]+"),
+    ),
+    (
+        "BINARY_COOKIE_SESSION",
+        re.compile(
+            rb"""(?i)(?:set-cookie|cookie)\s*[:=]\s*["']?[^\r\n"']*(?:session|sid|sessid|token|auth|jwt|csrf)\s*=\s*[A-Za-z0-9_\-./+=%]{8,}"""
+        ),
     ),
     (
         "BINARY_TOKEN_OR_PASSWORD",
@@ -169,6 +177,8 @@ PLACEHOLDER_SUBSTRINGS = (
     "待填写",
     "不保存",
     "示例",
+    "假样本",
+    "占位",
 )
 
 NON_SECRET_LITERAL_WORDS = {
@@ -194,7 +204,79 @@ NON_SECRET_LITERAL_WORDS = {
     "secret",
     "token",
     "bearer",
+    "session",
 }
+
+HANDOVER_REQUIRED_SECTIONS: List[Tuple[str, re.Pattern[str]]] = [
+    ("identity_ui", re.compile(r"(?i)(identity|avatar|voice|persona|用户身份|助手身份|头像|语音)")),
+    ("priority_conflict", re.compile(r"(?i)(priority|conflict|authoritative|memory\.md|优先级|冲突|为准)")),
+    ("cron_schedules", re.compile(r"(?i)(cron|/loop|schedule|routine|定时|计划任务)")),
+    ("spaces_purpose", re.compile(r"(?i)(spaces|ts-spaces|app\.db|空间|用途)")),
+    ("todo_snapshot", re.compile(r"(?i)(to-?do|task|backlog|待办)")),
+    ("oauth_credentials", re.compile(r"(?i)(oauth|connector|credential|login|env|连接器|凭证|重建)")),
+]
+
+HANDOVER_TEMPLATE_PLACEHOLDERS = (
+    "YYYY-MM-DD",
+    "<label>",
+    "example-app",
+    "muse-backup-YYYYMMDD-HHMMSS",
+)
+
+
+class SecretAllowlist:
+    """Auditable allowlist for verified false-positive secret scanner findings."""
+
+    def __init__(
+        self,
+        path_rules: Optional[List[Dict[str, object]]] = None,
+        line_rules: Optional[List[Dict[str, object]]] = None,
+        cli_globs: Sequence[str] = (),
+    ):
+        self.path_rules: List[Dict[str, object]] = list(path_rules or [])
+        self.line_rules: List[Dict[str, object]] = list(line_rules or [])
+        for g in cli_globs:
+            if g.strip():
+                self.path_rules.append(
+                    {"glob": g.strip(), "reason": "cli --allow-secret-path", "rules": []}
+                )
+
+    @classmethod
+    def from_file(cls, path: Path, cli_globs: Sequence[str] = ()) -> "SecretAllowlist":
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return cls(
+            path_rules=data.get("paths", []),
+            line_rules=data.get("path_lines", []),
+            cli_globs=cli_globs,
+        )
+
+    def match_exemption(self, rel_path: str, line_no: Optional[int], rule_name: str) -> Optional[str]:
+        rel_l = rel_path.lower()
+        name_l = Path(rel_path).name.lower()
+        rule_u = rule_name.upper()
+
+        if line_no is not None:
+            for item in self.line_rules:
+                target = str(item.get("rel_path", "")).lower()
+                if target != rel_l:
+                    continue
+                lines = {int(x) for x in item.get("lines", [])}
+                allowed_rules = {str(r).upper() for r in item.get("rules", [])}
+                if line_no in lines and (not allowed_rules or rule_u in allowed_rules):
+                    reason = str(item.get("reason") or "allowlist path_lines")
+                    return f"allowlist:line ({reason})"
+
+        for item in self.path_rules:
+            glob_pat = str(item.get("glob", "")).lower()
+            if not glob_pat:
+                continue
+            if fnmatch.fnmatch(rel_l, glob_pat) or fnmatch.fnmatch(name_l, glob_pat):
+                allowed_rules = {str(r).upper() for r in item.get("rules", [])}
+                if not allowed_rules or rule_u in allowed_rules:
+                    reason = str(item.get("reason") or f"allowlist path {glob_pat}")
+                    return f"allowlist:path ({reason})"
+
+        return None
 
 
 def _is_placeholder(value: str) -> bool:
@@ -225,8 +307,32 @@ def _is_likely_text(raw: bytes) -> bool:
         return False
 
 
-def scan_binary_secrets(raw: bytes, secret_mode: str) -> List[Dict[str, object]]:
+def _masked_line_context(text: str, start: int, end: int) -> str:
+    """Return a safe single-line snippet with the matched secret masked as ***."""
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    before = text[line_start:start]
+    after = text[end:line_end]
+    snippet = f"{before}***{after}".strip()
+    if len(snippet) > 120:
+        snippet = snippet[:117] + "..."
+    return snippet
+
+
+def _spans_overlap(a: Tuple[int, int], b: Tuple[int, int]) -> bool:
+    return a[0] < b[1] and b[0] < a[1]
+
+
+def scan_binary_secrets(
+    raw: bytes,
+    rel_path: str,
+    secret_mode: str,
+    allowlist: Optional[SecretAllowlist] = None,
+) -> Tuple[List[Dict[str, object]], List[Dict[str, object]]]:
     findings: List[Dict[str, object]] = []
+    exempted: List[Dict[str, object]] = []
     for rule_name, pattern in BINARY_SECRET_PATTERNS:
         m = pattern.search(raw)
         if not m:
@@ -234,71 +340,135 @@ def scan_binary_secrets(raw: bytes, secret_mode: str) -> List[Dict[str, object]]
         matched_str = m.group(0).decode("ascii", errors="ignore")
         if _is_placeholder(matched_str):
             continue
-        action = (
-            "excluded_binary_secret"
-            if secret_mode == "redact"
-            else secret_mode
-        )
+        exemption = allowlist.match_exemption(rel_path, None, rule_name) if allowlist else None
+        if exemption:
+            exempted.append(
+                {
+                    "rel_path": rel_path,
+                    "rule": rule_name,
+                    "line": None,
+                    "binary": True,
+                    "exemption": exemption,
+                }
+            )
+            continue
+        action = "excluded_binary_secret" if secret_mode == "redact" else secret_mode
         findings.append(
             {
+                "rel_path": rel_path,
                 "rule": rule_name,
                 "line": None,
                 "binary": True,
                 "action": action,
             }
         )
-    return findings
+    return findings, exempted
 
 
-def scan_and_redact(raw: bytes, secret_mode: str) -> Tuple[Optional[bytes], List[Dict[str, object]]]:
-    """Scan bytes for inline secrets (text AND binary).
+def scan_and_redact(
+    raw: bytes,
+    rel_path: str,
+    secret_mode: str,
+    allowlist: Optional[SecretAllowlist] = None,
+) -> Tuple[Optional[bytes], List[Dict[str, object]], List[Dict[str, object]]]:
+    """Scan bytes for inline secrets (text AND binary) with span deduplication and exemptions.
 
-    Returns (processed_bytes_or_None_if_quarantined, findings).
+    Returns (processed_bytes_or_None_if_quarantined, active_findings, exempted_findings).
     """
     if not _is_likely_text(raw):
-        bin_findings = scan_binary_secrets(raw, secret_mode=secret_mode)
+        bin_findings, bin_exempted = scan_binary_secrets(
+            raw, rel_path=rel_path, secret_mode=secret_mode, allowlist=allowlist
+        )
         if bin_findings and secret_mode == "redact":
-            # Quarantine binary files with embedded secrets rather than corrupting or leaking plaintext
-            return None, bin_findings
-        return raw, bin_findings
+            return None, bin_findings, bin_exempted
+        return raw, bin_findings, bin_exempted
 
     text = raw.decode("utf-8")
-    findings: List[Dict[str, object]] = []
+    lines = text.splitlines()
+    active_findings: List[Dict[str, object]] = []
+    exempted_findings: List[Dict[str, object]] = []
+    claimed_spans: List[Tuple[int, int]] = []
+    redactions_to_apply: List[Tuple[int, int, str]] = []
 
     for rule_name, pattern, group_idx in SECRET_PATTERNS:
-        matches = list(pattern.finditer(text))
-        if not matches:
-            continue
-
-        valid_matches = []
-        for m in matches:
+        for m in pattern.finditer(text):
             secret_val = m.group(group_idx)
             if not secret_val or _is_placeholder(secret_val):
                 continue
-            line_no = text.count("\n", 0, m.start(group_idx)) + 1
-            valid_matches.append((m.start(group_idx), m.end(group_idx), line_no))
 
-        if not valid_matches:
-            continue
+            span = (m.start(group_idx), m.end(group_idx))
+            # Prevent same-line / overlapping rule double-counting (e.g. BEARER_HEADER + BEARER_TOKEN)
+            if any(_spans_overlap(span, existing) for existing in claimed_spans):
+                continue
 
-        for _, _, line_no in valid_matches:
-            findings.append(
+            line_no = text.count("\n", 0, span[0]) + 1
+            line_text = lines[line_no - 1] if 1 <= line_no <= len(lines) else ""
+
+            exemption: Optional[str] = None
+            if INLINE_EXEMPT_MARKER.search(line_text):
+                exemption = "inline:muse-backup:allow-secret"
+            elif allowlist is not None:
+                exemption = allowlist.match_exemption(rel_path, line_no, rule_name)
+
+            claimed_spans.append(span)
+
+            if exemption:
+                exempted_findings.append(
+                    {
+                        "rel_path": rel_path,
+                        "rule": rule_name,
+                        "line": line_no,
+                        "binary": False,
+                        "exemption": exemption,
+                    }
+                )
+                continue
+
+            active_findings.append(
                 {
+                    "rel_path": rel_path,
                     "rule": rule_name,
                     "line": line_no,
                     "binary": False,
                     "action": "redacted" if secret_mode == "redact" else secret_mode,
+                    "masked_context": _masked_line_context(text, span[0], span[1]),
                 }
             )
+            if secret_mode == "redact":
+                redactions_to_apply.append((span[0], span[1], f"[REDACTED:{rule_name}]"))
 
-        if secret_mode == "redact":
-            for start, end, _ in reversed(valid_matches):
-                replacement = f"[REDACTED:{rule_name}]"
-                text = text[:start] + replacement + text[end:]
+    if secret_mode == "redact" and redactions_to_apply:
+        redactions_to_apply.sort(key=lambda x: x[0], reverse=True)
+        for start, end, replacement in redactions_to_apply:
+            text = text[:start] + replacement + text[end:]
+        return text.encode("utf-8"), active_findings, exempted_findings
 
-    if secret_mode == "redact" and findings:
-        return text.encode("utf-8"), findings
-    return raw, findings
+    return raw, active_findings, exempted_findings
+
+
+def validate_handover_text(text: str) -> Dict[str, object]:
+    """Validate HANDOVER.md completeness (non-empty, section coverage, leftover placeholders)."""
+    stripped = text.strip()
+    non_ws_chars = len(re.sub(r"\s+", "", stripped))
+    covered: List[str] = []
+    missing: List[str] = []
+    for name, pat in HANDOVER_REQUIRED_SECTIONS:
+        if pat.search(stripped):
+            covered.append(name)
+        else:
+            missing.append(name)
+
+    leftover_placeholders = [tok for tok in HANDOVER_TEMPLATE_PLACEHOLDERS if tok in stripped]
+    is_stub = non_ws_chars < 80 or len(covered) == 0
+
+    return {
+        "valid": (not is_stub) and len(missing) == 0 and len(leftover_placeholders) == 0,
+        "is_stub": is_stub,
+        "non_ws_chars": non_ws_chars,
+        "covered_sections": covered,
+        "missing_sections": missing,
+        "leftover_placeholders": leftover_placeholders,
+    }
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -339,6 +509,7 @@ def build_restore_note(
         f"- **Secret Mode:** `{sec['secret_mode']}`",
         f"- **Credential Files Excluded:** {sec['excluded_credential_files']} (paths hidden)",
         f"- **Inline/Binary Secrets Flagged/Redacted:** {len(sec['findings'])}",
+        f"- **Audited Secret Exemptions:** {len(sec.get('exempted_findings', []))}",
         f"- **Self-Contained Restore Script:** {'`tools/restore_muse.py`' if has_bundled_restore else 'Not bundled'}",
         f"- **Live State Handover Sheet:** {'`HANDOVER.md`' if has_handover else 'Not attached (pass `--handover` to include)'}",
         "",
@@ -374,9 +545,7 @@ def build_restore_note(
         f"system crontab `{cron['system_crontab']['status']}` ({len(cron['system_crontab']['entries'])} entries)"
     )
     srv = state_inventory["running_servers"]
-    lines.append(
-        f"- **Listening Servers:** {len(srv['listening_ports'])} ({srv['status']})"
-    )
+    lines.append(f"- **Listening Servers:** {len(srv['listening_ports'])} ({srv['status']})")
     lines.append(f"- **Local Avatar Assets:** {len(state_inventory['avatar_assets'])}")
 
     restore_cmd = "tools/restore_muse.py" if has_bundled_restore else "scripts/restore_muse.py"
@@ -514,6 +683,8 @@ def run_backup(
     overwrite_dir: bool = False,
     allow_empty: bool = False,
     handover_path: Optional[Path] = None,
+    require_handover: bool = False,
+    allowlist: Optional[SecretAllowlist] = None,
     layout: Optional[Dict[str, object]] = None,
 ) -> Tuple[int, Dict[str, object]]:
     cats = list(selected_categories) if selected_categories is not None else resolve_categories(profile=profile)
@@ -534,16 +705,21 @@ def run_backup(
     payloads: List[Tuple[str, bytes]] = []
     manifest_files: List[Dict[str, object]] = []
     all_secret_findings: List[Dict[str, object]] = []
+    all_exempted_findings: List[Dict[str, object]] = []
     quarantined_binaries: List[Dict[str, object]] = []
     category_counts: Dict[str, int] = {}
 
     for item in included:
         src_path = workspace / Path(item.rel_path)
         raw = src_path.read_bytes()
-        processed, findings = scan_and_redact(raw, secret_mode=secret_mode)
+        processed, findings, exempted = scan_and_redact(
+            raw, rel_path=item.rel_path, secret_mode=secret_mode, allowlist=allowlist
+        )
 
         for f in findings:
-            all_secret_findings.append({"rel_path": item.rel_path, **f})
+            all_secret_findings.append({"category": item.category, **f})
+        for ex in exempted:
+            all_exempted_findings.append({"category": item.category, **ex})
 
         if processed is None:
             quarantined_binaries.append(
@@ -569,19 +745,41 @@ def run_backup(
         )
         category_counts[item.category] = category_counts.get(item.category, 0) + 1
 
-    # Optional HANDOVER.md (also secret-scanned!)
+    # Optional (or required) HANDOVER.md with completeness validation & secret scanning
     handover_bytes: Optional[bytes] = None
+    handover_validation: Optional[Dict[str, object]] = None
     if handover_path is not None:
         hp = handover_path.expanduser().resolve()
         if not hp.is_file():
             raise FileNotFoundError(f"Handover file not found: {hp}")
         h_raw = hp.read_bytes()
-        h_proc, h_findings = scan_and_redact(h_raw, secret_mode=secret_mode)
+        h_proc, h_findings, h_exempted = scan_and_redact(
+            h_raw, rel_path="HANDOVER.md", secret_mode=secret_mode, allowlist=allowlist
+        )
         for f in h_findings:
-            all_secret_findings.append({"rel_path": "HANDOVER.md", **f})
+            all_secret_findings.append({"category": "handover", **f})
+        for ex in h_exempted:
+            all_exempted_findings.append({"category": "handover", **ex})
         if h_proc is None:
             raise ValueError("Handover file must be UTF-8 markdown text without binary secrets.")
+        handover_validation = validate_handover_text(h_proc.decode("utf-8", errors="replace"))
+        if handover_validation["is_stub"]:
+            return 4, {
+                "status": "aborted_invalid_handover",
+                "workspace": str(workspace),
+                "handover_validation": handover_validation,
+                "message": (
+                    "HANDOVER.md is empty or an unfilled stub (<80 non-whitespace chars or 0 recognized sections). "
+                    "Fill in live runtime state (identity, priorities, cron, Spaces, to-dos, OAuth/credential names) before bundling."
+                ),
+            }
         handover_bytes = h_proc
+    elif require_handover:
+        return 4, {
+            "status": "aborted_missing_handover",
+            "workspace": str(workspace),
+            "message": "--require-handover was set, but no --handover <HANDOVER.md> file was provided.",
+        }
 
     if secret_mode == "strict" and all_secret_findings:
         return 2, {
@@ -589,6 +787,7 @@ def run_backup(
             "workspace": str(workspace),
             "profile": profile,
             "secret_findings": all_secret_findings,
+            "exempted_findings": all_exempted_findings,
         }
 
     # Refuse accidental empty (0-file) backups unless explicitly allowed
@@ -631,8 +830,14 @@ def run_backup(
         warnings.append(
             "0 core_identity and 0 memory files found — double-check --workspace points to your real Muse root."
         )
-    if resolved_layout.get("type") == "flat" and not resolved_layout.get("layer1_anchors"):
-        warnings.append("No Muse anchor files (SOUL.md/MEMORY.md/custom-skills/) detected at root.")
+    if resolved_layout.get("type") == "flat":
+        if not resolved_layout.get("layer1_anchors"):
+            warnings.append("No Muse anchor files (SOUL.md/MEMORY.md/custom-skills/) detected at root.")
+        else:
+            warnings.append(
+                "Single-layer (flat) layout detected — no workspace/ second layer found. "
+                "Verify this is intentional and that custom-skills/ or cron.d/ do not live in a separate layer."
+            )
     if oversized_excluded:
         sample = ", ".join(x["rel_path"] for x in oversized_excluded[:5])
         warnings.append(
@@ -643,6 +848,16 @@ def run_backup(
         warnings.append(
             f"{len(quarantined_binaries)} binary file(s) excluded in redact mode due to embedded secrets: {sample_b}"
         )
+    if handover_validation is not None and not handover_validation["valid"]:
+        missing_s = ", ".join(handover_validation["missing_sections"])
+        leftover_s = ", ".join(handover_validation["leftover_placeholders"])
+        parts = []
+        if missing_s:
+            parts.append(f"missing sections: {missing_s}")
+        if leftover_s:
+            parts.append(f"template placeholders still present: {leftover_s}")
+        if parts:
+            warnings.append(f"HANDOVER.md incomplete ({'; '.join(parts)}).")
 
     state_bytes = (json.dumps(state_inventory, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
@@ -651,6 +866,11 @@ def run_backup(
     bundled_restore_bytes: Optional[bytes] = (
         restore_script_path.read_bytes() if restore_script_path.is_file() else None
     )
+
+    # Strip masked_context from MANIFEST.json findings to keep persisted manifest minimal & safe
+    persisted_findings = [
+        {k: v for k, v in f.items() if k != "masked_context"} for f in all_secret_findings
+    ]
 
     manifest: Dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
@@ -667,6 +887,7 @@ def run_backup(
             sha256_bytes(bundled_restore_bytes) if bundled_restore_bytes is not None else None
         ),
         "handover_sha256": sha256_bytes(handover_bytes) if handover_bytes is not None else None,
+        "handover_validation": handover_validation,
         "warnings": warnings,
         "summary": {
             "total_files": len(manifest_files),
@@ -681,7 +902,8 @@ def run_backup(
             "excluded_credential_files": len(cred_excluded),
             "credential_paths_redacted": True,
             "quarantined_binary_files": len(quarantined_binaries),
-            "findings": all_secret_findings,
+            "findings": persisted_findings,
+            "exempted_findings": all_exempted_findings,
         },
         "files": manifest_files,
         "excluded": [
@@ -745,6 +967,7 @@ def run_backup(
         "warnings": warnings,
         "self_contained_restore_bundled": bundled_restore_bytes is not None,
         "handover_included": handover_bytes is not None,
+        "handover_validation": handover_validation,
         "artifacts": artifacts,
         "summary": manifest["summary"],
         "security": manifest["security"],
@@ -810,10 +1033,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="How to handle inline/binary secrets detected in files (default: redact).",
     )
+    parser.add_argument(
+        "--secret-allowlist",
+        help="Path to JSON allowlist file for verified false-positive secret findings (auto-loads <root>/.muse-backup-allowlist.json if present).",
+    )
+    parser.add_argument(
+        "--allow-secret-path",
+        action="append",
+        default=[],
+        help="Exempt verified false-positive path/glob from secret scanner (repeatable or comma-separated).",
+    )
     parser.add_argument("--max-file-mb", type=float, default=None, help="Skip files larger than N MB.")
     parser.add_argument(
         "--handover",
-        help="Path to an agent-generated HANDOVER.md to secret-scan and bundle at archive root.",
+        help="Path to an agent-generated HANDOVER.md to validate, secret-scan, and bundle at archive root.",
+    )
+    parser.add_argument(
+        "--require-handover",
+        action="store_true",
+        help="Abort if --handover is not provided (enforces live semantic handover sheet).",
     )
     parser.add_argument(
         "--allow-empty",
@@ -869,6 +1107,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             include_opt_in=opt_in_list,
             explicit_categories=explicit_cats,
         )
+
+        cli_allow_globs: List[str] = []
+        for entry in args.allow_secret_path:
+            cli_allow_globs.extend(p.strip() for p in entry.split(",") if p.strip())
+
+        allowlist_path: Optional[Path] = None
+        if args.secret_allowlist:
+            allowlist_path = Path(args.secret_allowlist).expanduser().resolve()
+            if not allowlist_path.is_file():
+                raise FileNotFoundError(f"Secret allowlist file not found: {allowlist_path}")
+        elif cfg.get("secret_allowlist"):
+            allowlist_path = Path(str(cfg["secret_allowlist"])).expanduser().resolve()
+        else:
+            auto_allow = workspace / ".muse-backup-allowlist.json"
+            if auto_allow.is_file():
+                allowlist_path = auto_allow
+
+        allowlist = (
+            SecretAllowlist.from_file(allowlist_path, cli_globs=cli_allow_globs)
+            if allowlist_path is not None
+            else (SecretAllowlist(cli_globs=cli_allow_globs) if cli_allow_globs else None)
+        )
     except (FileNotFoundError, json.JSONDecodeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -915,6 +1175,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             overwrite_dir=args.overwrite_dir,
             allow_empty=args.allow_empty,
             handover_path=handover_path,
+            require_handover=args.require_handover,
+            allowlist=allowlist,
             layout=layout,
         )
     except (FileNotFoundError, FileExistsError, PermissionError, ValueError) as exc:
@@ -928,10 +1190,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("BACKUP ABORTED (strict mode): inline/binary secrets detected in source files:")
             for f in result["secret_findings"]:
                 loc = f":{f['line']}" if f.get("line") else " (binary)"
-                print(f"  - {f['rel_path']}{loc} [{f['rule']}]")
-            print("Re-run with --secret-mode redact to mask text secrets / quarantine binary secrets safely.")
+                ctx = f"  |  {f['masked_context']}" if f.get("masked_context") else ""
+                print(f"  - {f['rel_path']}{loc} [{f['category']}/{f['rule']}]{ctx}")
+            print()
+            print("How to resolve:")
+            print("  1. If real secrets: move them to .env / secret store, or use --secret-mode redact.")
+            print("  2. If verified false-positive examples (e.g. spec docs): add 'muse-backup: allow-secret' on that line,")
+            print("     create .muse-backup-allowlist.json, or pass --allow-secret-path <rel-path>.")
         elif code == 3:
             print(f"BACKUP ABORTED (empty): {result['message']}")
+        elif code == 4:
+            print(f"BACKUP ABORTED (handover): {result['message']}")
         else:
             mode_label = "BACKUP COMPLETE" if execute else "DRY RUN (NO FILES WRITTEN)"
             print(f"[{mode_label}] {result['snapshot_id']}")
@@ -963,7 +1232,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"Security         : mode={sec['secret_mode']}, "
                 f"credential_files_excluded={sec['excluded_credential_files']}, "
                 f"quarantined_binaries={sec['quarantined_binary_files']}, "
-                f"findings={len(sec['findings'])}"
+                f"findings={len(sec['findings'])}, "
+                f"exempted={len(sec.get('exempted_findings', []))}"
             )
             for finding in sec["findings"]:
                 loc = f":{finding['line']}" if finding.get("line") else " (binary)"

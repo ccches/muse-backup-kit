@@ -1,6 +1,6 @@
 # Muse Backup Kit (`muse-backup-kit`)
 
-一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **核心状态安全备份、校验与恢复工具包**（`v1.5.0`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
+一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **核心状态安全备份、校验与恢复工具包**（`v1.6.0`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
 
 > **重要范围说明（先看这一条，避免误解）**
 > 本工具默认采用 **`--profile core`（核心包）**，**不是盲目全盘打包**：
@@ -43,11 +43,12 @@ python3 /tmp/muse-backup-kit/muse-backup/scripts/restore_muse.py --backup ./muse
   * `backup_muse.py` 与 `restore_muse.py` 不传 `--execute` 均默认只读 `dry-run`、绝不写盘。
   * `--format dir` 默认拒绝覆盖已有非空目录；`--overwrite-dir` 仅允许替换已有 `MANIFEST.json` 的既有快照目录并保留 `.git/`。
   * 内置 **`restore_muse.py --backup <zip> --drill`** 一键空目录恢复演练：在隔离临时空目录中真实还原并做写入后 SHA-256 逐文件校验，演练完自动清理。
-* **严格隐私与全规则 + 二进制秘密扫描**：
+* **严格隐私与全规则 + 二进制秘密扫描（含审计级白名单）**：
   * 每文件 SHA-256 校验 + `STATE_INVENTORY.json` / `tools/restore_muse.py` / `HANDOVER.md` 校验 + 额外文件检测 + 路径穿越防护。
-  * 文本内联密钥扫描覆盖云/AI/Git Token、PEM 私钥、`Authorization: Bearer`、JWT、URL 内嵌凭证、Cookie/Session、裸 `token:`/`secret:`、≥8 位密码、中文「密码/密钥/令牌：…」；并支持**二进制字节级扫描**（`redact` 模式下自动隔离含秘密的二进制文件，绝不静默入包；`strict` 模式下中止）。
-  * 空包保护（0 文件拒绝生成假成功包，退出码 3）、0 core 文件告警、超大文件（>25MB）在摘要中显式点名；同秒重跑 `.zip`/`.tar.gz` 自动追加 `-01` 序号防覆盖。
-  * 每个备份包**离线自包含**内嵌 `tools/restore_muse.py`，并支持 `--handover HANDOVER.md` 把现行 cron、Spaces 用途、待办快照、OAuth/凭证名称重建表一并打入快照。
+  * 文本内联密钥扫描覆盖云/AI/Git Token、PEM 私钥、`Authorization: Bearer`、JWT、URL 内嵌凭证、Cookie/Session（含首项 `Cookie: session=<值>`）、裸 `token:`/`secret:`、≥8 位密码、中文「密码/密钥/令牌：…」并按 span 去重（同一行不重复计数）；同时支持**二进制字节级扫描**（`redact` 模式自动隔离排除含秘密的二进制文件，`strict` 模式中止）。
+  * **`strict` 误报白名单机制**：支持行内注释 `muse-backup: allow-secret`、`.muse-backup-allowlist.json` / `--secret-allowlist`（路径 glob / 规则限定 / 精确行号）及 `--allow-secret-path`，所有豁免均记入 `security.exempted_findings` 可审计；`strict` 中止时打印脱敏上下文片段（值替换为 `***`）。
+  * 空包保护（0 文件拒绝，退出码 3）、单层布局告警、0 core 文件告警、超大文件（>25MB）显式点名；同秒重跑 `.zip`/`.tar.gz` 自动追加 `-01` 序号防覆盖。
+  * 每个备份包**离线自包含**内嵌 `tools/restore_muse.py`，并支持 `--handover HANDOVER.md`（内置 6 大语义章节完整性校验，拒绝空壳交接页，可选 `--require-handover` 强制开启）。
   * OS 级运行时探针（`crontab -l`、`ss`/`lsof`）默认关闭，迁移交接时按需 `--probe-runtime` 开启。
 * **安全边界与已知限制（透明声明）**：
   * **无签名哈希威胁模型**：`MANIFEST.json` 的 SHA-256 哈希用于防意外损坏、截断和单边篡改，**不防御**同时改写文件与 `MANIFEST.json` 的主动攻击；如需上传到不可信位置，请先用 GPG/age 外部加密签名。
@@ -70,7 +71,8 @@ muse-backup-kit/
     │   ├── restore-guide.md           # 校验、恢复与带外状态迁移指南
     │   └── runtime-handover.md        # 托管 Spaces / app.db / cron 计划 / 后台服务器交接手册
     ├── assets/
-    │   └── backup-config.example.json # 可选的持久化偏好配置模板
+    │   ├── backup-config.example.json    # 可选的持久化偏好配置模板
+    │   └── secret-allowlist.example.json # 审计级秘密扫描白名单模板
     └── scripts/
         ├── discover_muse.py           # 识别 Muse 双层路径、区分核心包与可选区
         ├── inventory_runtime.py       # 盘点 Spaces / app.db / custom-connectors / cron / 头像
