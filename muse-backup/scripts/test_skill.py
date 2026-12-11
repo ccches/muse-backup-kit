@@ -369,15 +369,26 @@ class MuseBackupKitV13Tests(unittest.TestCase):
             self.assertFalse((new_hatch / "workspace" / "workspace").exists())
             self.assertTrue((Path(r_exec_data["safety_backup_dir"]) / "SOUL.md").is_file())
 
-            # 8. Verify integrity & tamper detection
+            # 8. Verify integrity, mandatory empty-dir --drill, & tamper detection
             self.assertEqual(
                 run_cli(RESTORE, "--backup", str(artifacts_by_fmt["zip"]), "--verify-only").returncode,
                 0,
             )
+            drill_res = run_cli(RESTORE, "--backup", str(artifacts_by_fmt["zip"]), "--drill", "--json")
+            self.assertEqual(drill_res.returncode, 0, drill_res.stderr)
+            drill_data = json.loads(drill_res.stdout)
+            self.assertEqual(drill_data["status"], "drill_passed")
+            self.assertTrue(drill_data["temp_dir_cleaned"])
+            self.assertGreater(drill_data["restored_to_empty_dir"], 10)
+
             orig_state = (snap_dir / "STATE_INVENTORY.json").read_text(encoding="utf-8")
             (snap_dir / "STATE_INVENTORY.json").write_text(orig_state + " ", encoding="utf-8")
             self.assertEqual(
                 run_cli(RESTORE, "--backup", str(snap_dir), "--verify-only").returncode,
+                2,
+            )
+            self.assertEqual(
+                run_cli(RESTORE, "--backup", str(snap_dir), "--drill").returncode,
                 2,
             )
             (snap_dir / "STATE_INVENTORY.json").write_text(orig_state, encoding="utf-8")

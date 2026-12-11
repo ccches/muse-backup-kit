@@ -1,40 +1,53 @@
 # Muse Backup Kit (`muse-backup-kit`)
 
-一个符合开放 **Agent Skills (`SKILL.md`)** 规范、面向 **Meta Muse Secure VM 真实双层结构** 的安全备份、状态盘点与恢复工具包（`v1.3.0`）。
+一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **核心状态安全备份、校验与恢复工具包**（`v1.4.0`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
 
-Meta Muse 官方的账号数据导出通常只包含对话日志与上传文件，**不包含** VM 里的 `SOUL.md`、`MEMORY.md`、`custom-skills/` 和 `cron.d/`；而直接全目录打包又容易把派生记忆索引、Spaces 的 `app.db` 甚至 `api-key` 文件混进备份包。`muse-backup-kit` 采用 **核心包默认 + 可选区按需加收 + 默认 dry-run 批准闸门 + 运行时状态盘点层** 来解决这些问题。
+> **重要范围说明（先看这一条，避免误解）**
+> 本工具默认采用 **`--profile core`（核心包）**，**不是盲目全盘打包**：
+> * **默认包含**：`SOUL.md`、`IDENTITY.md`、`USER.md`、`PROACTIVE_PREFERENCES.md`、`MEMORY.md`、人工/整理记忆（`memory/`）、`goals/`、`your_files/`、`custom-skills/`、`custom-connectors/`、`cron.d/`、非敏感配置。
+> * **默认不包含（按需加 `--include`）**：Spaces 源码（`--include spaces_code`）、Space 数据库 `app.db`（`--include spaces_data`）、派生记忆库 `memory/bank/` 与 `memory/derived/`（`--include derived_memory`）、普通工作区上传与大媒体文件（`--include workspace_files`）。
+> * **永远硬排除**：`.env`、`api-key*`、`*.pem`、`*.key`、`id_rsa*`、`*credential*`、`token*` 等凭据文件（清单中连凭据路径也不泄露）。
+
+---
+
+## 30 秒冷启动（最稳用法）
+
+### 方式 1：直接发给你的 Muse 一句话（推荐）
+把下面这句话复制发给 Muse 即可（自带仓库地址、范围、默认本地 zip、dry-run 确认和必做恢复演练）：
+
+> 用 https://github.com/ccches/muse-backup-kit 备份我的 Muse，先 dry-run 发我确认，默认 core 加 Spaces 源码，不含凭证，只打本地 zip，打完校验并恢复演练。
+
+*(如果只需要核心人格/记忆/技能、不需要 Spaces 源码，把“加 Spaces 源码”去掉即可。)*
+
+### 方式 2：终端三行冷启动命令
+```bash
+git clone https://github.com/ccches/muse-backup-kit.git /tmp/muse-backup-kit
+python3 /tmp/muse-backup-kit/muse-backup/scripts/backup_muse.py --profile core --include spaces_code
+# 审完上面的 dry-run 清单确认无误后，再加 --execute 写盘并跑空目录恢复演练：
+python3 /tmp/muse-backup-kit/muse-backup/scripts/backup_muse.py --profile core --include spaces_code --execute
+python3 /tmp/muse-backup-kit/muse-backup/scripts/restore_muse.py --backup ./muse-backups/muse-backup-*.zip --drill
+```
+
+> **关于第三方脚本执行审批**：在 Meta Muse Secure VM 中，首次运行从 GitHub 拉取的第三方 Python 脚本通常会触发平台执行风险确认弹窗——这是正常且有益的安全机制。本项目全部脚本仅使用 Python 3 标准库、无外部依赖，且备份与恢复均默认只读 `dry-run`，可先审清单再批准写盘。
 
 ---
 
 ## 核心特性
 
-* **原生适配 Meta Muse 真实双层路径（同时兼容单层布局）**：
-  * 自动识别 `/home/hatch/`（Layer 1：`SOUL.md`、`MEMORY.md`、`memory/`）+ `/home/hatch/workspace/`（Layer 2：`workspace/custom-skills/`、`workspace/custom-connectors/`、`workspace/cron.d/`、`workspace/ts-spaces/`、`workspace/memory/`）双层结构并原样保留相对路径；即使传入 `--workspace /home/hatch/workspace` 也会自动收敛到父目录 `/home/hatch`，避免漏掉第一层人格与记忆，恢复时同样自动防止 `workspace/workspace/` 误嵌套。
-  * **核心包（`--profile core`，默认）**：
-    * `core_identity`：`SOUL.md`、`IDENTITY.md`、`USER.md`、`PROACTIVE_PREFERENCES.md`、`AGENTS.md`、`TOOLS.md`、`HEARTBEAT.md`、`BOOTSTRAP.md` 等
-    * `memory`：`MEMORY.md` 与 `memory/`、`workspace/memory/`、`journal/`、`notes/` 下的人工/整理记忆（自动剥离 `memory/bank/`、`memory/derived/`、索引缓存与 `.db`/`.sqlite`）
-    * `goals`：`goals/`、`workspace/goals/`
-    * `user_files`：`your_files/`、`workspace/your_files/`
-    * `skills`：`custom-skills/`、`workspace/custom-skills/`、`skills/`、`.agents/skills/`、`.muse/skills/`
-    * `connectors`：`custom-connectors/`、`workspace/custom-connectors/`、`connectors/`
-    * `automations`：`cron.d/`、`workspace/cron.d/`、`routines/`、`automations/`、`cron/`、`schedules/`、`workflows/`、`hooks/`
-    * `configs`：非敏感配置文件与规则
-  * **可选区（默认不收，按需 `--include` 或切换 `--profile`）**：
-    * `derived_memory`：派生记忆库与索引缓存（`memory/bank/`、`workspace/memory/bank/`、`memory/derived/`、`memory/index/`、`*.faiss`、`memory.db`）
-    * `spaces_code`：`ts-spaces/`、`workspace/ts-spaces/`、`spaces/` 应用源码（自动排除 `node_modules`/构建产物与数据库）
-    * `spaces_data`：Spaces 运行时数据与数据库（`app.db`、`*.sqlite*`、`ts-spaces/*/data/`）
-    * `workspace_files`：其他普通工作区文件
-* **备份与恢复双向默认 `dry-run` 闸门 + 目录覆盖保护**：
-  * `backup_muse.py` 与 `restore_muse.py` 不传 `--execute` 均只做预览、**零写盘**；
-  * `--format dir` 默认拒绝覆盖任何已存在的非空目录，即使传 `--overwrite-dir` 也仅允许替换已有 `MANIFEST.json` 的既有快照目录（且保留 `.git/`），绝不误删用户目录。
-* **文件系统外状态盘点层（`STATE_INVENTORY.json`）**：默认只读文件系统（OS 级 `crontab`/`ss`/`lsof` 探针默认关闭，按需 `--probe-runtime` 开启），记录 Spaces 应用与 `app.db` 位置、`cron.d`、自定义连接器、头像资产，以及恢复后需手动确认的 UI 头像/语音、OAuth Connectors、密钥与定时任务重启清单。
-* **严密的安全与隐私过滤**：
-  * 硬排除 `.env`、`api-key`、`api_key`、`api-key.*`、`*-api-key*`、`*.pem`、`*.key`、`id_rsa*`、`*credential*`、`secret*`、`token*` 等凭据文件（保留 `.example`/`.sample`/`.template` 模板），且 **`MANIFEST.json` 与默认清单不泄露被排除凭据的具体路径**，只记聚合数量。
-  * 内联密钥扫描支持 `redact`（默认，仅在备份副本脱敏，**绝不改动源文件**）、`warn`、`strict`（发现即中止）三种模式。
-* **多格式输出 & 可验证安全恢复**：
-  * 支持 `.zip` / `.tar.gz` / 干净目录（适合推送到 GitHub 私有仓库保留 diff）及云盘/笔记 Connector 多目标选择。
-  * 每文件 SHA-256 校验、额外文件检测、篡改检测、路径穿越防护、`--dry-run` 恢复演练、按分类选择性恢复（如 `--categories core_identity,memory`），以及覆盖前自动生成 `.muse-pre-restore-*` 安全副本。
-* **零外部依赖**：全部脚本仅使用 Python 3 标准库（Python 3.8+），无需 `pip install`。
+* **原生适配真实双层路径（同时兼容单层布局）**：
+  * 自动识别 `/home/hatch/`（Layer 1：`SOUL.md`、`PROACTIVE_PREFERENCES.md`、`MEMORY.md`、`memory/`、`goals/`、`your_files/`）+ `/home/hatch/workspace/`（Layer 2：`workspace/custom-skills/`、`workspace/custom-connectors/`、`workspace/cron.d/`、`workspace/ts-spaces/`、`workspace/goals/`、`workspace/your_files/`）。
+  * 即使误传 `--workspace /home/hatch/workspace` 也会自动收敛到父目录 `/home/hatch`；恢复时误传 `--target /home/hatch/workspace` 也会自动防止 `workspace/workspace/` 嵌套。
+  * 自动剪枝 Linux Home 下 `.bash_history`、`.ssh/`、`.npm/`、`.local/`、`.nvm/` 等系统与缓存目录。
+* **默认本地 `.zip` + 双向 `dry-run` 闸门 + 必做恢复演练**：
+  * 默认只输出本地带时间戳的 `.zip`（零额外配置；需要时可选 `.tar.gz`、目录快照推 GitHub 私有库，或上传 Google Drive / Notion）。
+  * `backup_muse.py` 与 `restore_muse.py` 不传 `--execute` 均默认只读 `dry-run`、绝不写盘。
+  * `--format dir` 默认拒绝覆盖已有非空目录；`--overwrite-dir` 仅允许替换已有 `MANIFEST.json` 的既有快照目录并保留 `.git/`。
+  * 内置 **`restore_muse.py --backup <zip> --drill`** 一键空目录恢复演练：在隔离临时空目录中真实还原并做写入后 SHA-256 逐文件校验，演练完自动清理。
+* **严格隐私与防篡改**：
+  * 每文件 SHA-256 校验 + `STATE_INVENTORY.json` 校验 + 额外文件检测 + 路径穿越防护。
+  * 文本内联密钥扫描默认 `redact` 脱敏（绝不修改源文件），同时支持 `warn` / `strict`；被排除的凭据文件路径**不写入** `MANIFEST.json`。
+  * OS 级运行时探针（`crontab -l`、`ss`/`lsof`）默认关闭，迁移交接时按需 `--probe-runtime` 开启。
+* **配套运行时交接手册**：内置 [runtime-handover.md](./muse-backup/references/runtime-handover.md)，覆盖托管 Spaces（`app.db` 一致性备份）、`cron.d`/`/loop` 防重跑切换、后台服务器端口与 7 步迁移顺序。
 
 ---
 
@@ -45,71 +58,61 @@ muse-backup-kit/
 ├── README.md
 ├── LICENSE
 └── muse-backup/                       # 可直接安装的 Skill 目录（目录名与 SKILL.md 的 name 一致）
-    ├── SKILL.md                       # Skill 主指令（核心包 + 批准闸门 + 多目标交互）
+    ├── SKILL.md                       # Skill 主指令（核心包提醒 + 默认本地 zip + 必做恢复演练）
     ├── references/
-    │   ├── destinations.md            # 多备份目标手册（压缩包 / GitHub 私有库 / 云盘 / 定时备份）
+    │   ├── destinations.md            # 可选目标手册（压缩包 / GitHub 私有库 / 云盘 / 定时备份）
     │   ├── restore-guide.md           # 校验、恢复与带外状态迁移指南
     │   └── runtime-handover.md        # 托管 Spaces / app.db / cron 计划 / 后台服务器交接手册
     ├── assets/
     │   └── backup-config.example.json # 可选的持久化偏好配置模板
     └── scripts/
-        ├── discover_muse.py           # 识别 Muse 真实路径、区分核心包与可选区
-        ├── inventory_runtime.py       # 盘点 Spaces / app.db / cron / 服务端口 / 头像与带外状态
+        ├── discover_muse.py           # 识别 Muse 双层路径、区分核心包与可选区
+        ├── inventory_runtime.py       # 盘点 Spaces / app.db / custom-connectors / cron / 头像
         ├── backup_muse.py             # 默认 dry-run 预览，--execute 执行脱敏打包与清单生成
-        ├── restore_muse.py            # SHA-256 校验、防篡改/路径穿越、演练与安全恢复
-        └── test_skill.py              # 覆盖真实 Muse 布局的端到端自动化测试套件
+        ├── restore_muse.py            # SHA-256 校验、--drill 空目录恢复演练与安全恢复
+        └── test_skill.py              # 真实双层结构端到端自动化测试套件
 ```
 
 ---
 
-## 如何安装到 Meta Muse（或其他 Agent）
+## 常驻安装到 Meta Muse（可选）
 
-将 `muse-backup/` 整个目录复制或上传到 Muse 工作区的技能目录：
-* `<muse-workspace>/custom-skills/muse-backup/` 或 `<muse-workspace>/skills/muse-backup/`（也兼容 `.agents/skills/muse-backup/`）
+如果不想每次临时 clone，可直接将 `muse-backup/` 安装到你的 Muse 技能目录：
 
-对话中直接说：
-* 「**盘点并备份我的 Muse**」
-* 「**把我的核心记忆、custom-skills 和 Spaces 源码一起备份**」
-* 「**从之前的备份只恢复 SOUL.md 和 MEMORY.md**」
+```bash
+git clone https://github.com/ccches/muse-backup-kit.git /tmp/muse-backup-kit
+cp -r /tmp/muse-backup-kit/muse-backup ~/workspace/custom-skills/muse-backup
+```
+
+*(其他支持 Agent Skills 的工具可复制到 `.agents/skills/muse-backup/` 或 `.claude/skills/muse-backup/`。)*
 
 ---
 
-## 命令行使用示例
+## 常用命令行参考
 
 ```bash
-# 1. 盘点文件系统（核心包 + 可选区概览）与运行时状态（Spaces / cron / 服务 / 头像）
-python3 muse-backup/scripts/discover_muse.py --workspace /path/to/workspace
-python3 muse-backup/scripts/inventory_runtime.py --workspace /path/to/workspace
+# 1. 查看范围盘点与运行时状态（只读，不写盘）
+python3 muse-backup/scripts/discover_muse.py --workspace /home/hatch
+python3 muse-backup/scripts/inventory_runtime.py --workspace /home/hatch
 
-# 2. 默认 dry-run 预览（不写盘，先确认范围与安全摘要）
-python3 muse-backup/scripts/backup_muse.py \
-  --workspace /path/to/workspace \
-  --output ./backups \
-  --profile core
+# 2. 默认 dry-run 预览（不写盘）
+python3 muse-backup/scripts/backup_muse.py --workspace /home/hatch --output ./backups --profile core
 
-# 3. 确认无误后加 --execute 执行核心包备份（如要顺带收 Spaces 源码可加 --include spaces_code）
+# 3. 确认后加 --execute 生成本地 zip（加 --include spaces_code 可顺带收 Spaces 源码）
 python3 muse-backup/scripts/backup_muse.py \
-  --workspace /path/to/workspace \
+  --workspace /home/hatch \
   --output ./backups \
   --profile core \
-  --format zip \
-  --secret-mode redact \
+  --include spaces_code \
   --execute
 
-# 4. 校验备份包完整性（校验所有 payload 文件 + STATE_INVENTORY.json 的 SHA-256）
-python3 muse-backup/scripts/restore_muse.py \
-  --backup ./backups/muse-backup-20261211-160000.zip \
-  --verify-only
+# 4. 必做：校验哈希 + 空目录恢复演练（隔离临时目录真实解压校验后自动清理）
+python3 muse-backup/scripts/restore_muse.py --backup ./backups/muse-backup-20261211-160000.zip --verify-only
+python3 muse-backup/scripts/restore_muse.py --backup ./backups/muse-backup-20261211-160000.zip --drill
 
-# 5. 演练恢复（默认 dry-run，不写盘）& 确认后加 --execute 执行恢复
-python3 muse-backup/scripts/restore_muse.py \
-  --backup ./backups/muse-backup-20261211-160000.zip \
-  --target /path/to/new-home
-
-python3 muse-backup/scripts/restore_muse.py \
-  --backup ./backups/muse-backup-20261211-160000.zip \
-  --target /path/to/new-home \
-  --execute
+# 5. 真正恢复到目标目录（先默认 dry-run 预览，确认后再加 --execute）
+python3 muse-backup/scripts/restore_muse.py --backup ./backups/muse-backup-20261211-160000.zip --target /home/hatch
+python3 muse-backup/scripts/restore_muse.py --backup ./backups/muse-backup-20261211-160000.zip --target /home/hatch --execute
 ```
 
 ---

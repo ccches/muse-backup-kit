@@ -22,6 +22,7 @@ import os
 import shutil
 import sys
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -312,6 +313,35 @@ def restore_backup(
     return 0, result
 
 
+def drill_restore(backup_path: Path, categories: Optional[Sequence[str]] = None) -> Tuple[int, Dict[str, object]]:
+    """Perform a real end-to-end restore drill into an isolated temporary empty directory,
+    verify every restored file's SHA-256 on disk, and automatically clean up the temp dir.
+    """
+    with tempfile.TemporaryDirectory(prefix="muse-restore-drill-") as tmp_dir:
+        drill_target = Path(tmp_dir) / "muse-root"
+        code, res = restore_backup(
+            backup_path=backup_path,
+            target_dir=drill_target,
+            categories=categories,
+            execute=True,
+            skip_verify=False,
+            safety_backup=False,
+            strict_target=True,
+        )
+        if code != 0:
+            return code, {"status": "drill_failed", "details": res}
+
+        restored_files = res.get("create", [])
+        return 0, {
+            "status": "drill_passed",
+            "snapshot_id": res.get("snapshot_id"),
+            "verified_files": res["verification"]["verified_files"],
+            "restored_to_empty_dir": len(restored_files),
+            "sample_restored_files": restored_files[:10],
+            "temp_dir_cleaned": True,
+        }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -322,6 +352,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--backup", required=True, help="Path to backup (.zip, .tar.gz, or directory).")
     parser.add_argument("--target", help="Target workspace directory to restore into.")
     parser.add_argument("--verify-only", action="store_true", help="Only verify MANIFEST.json SHA-256 hashes.")
+    parser.add_argument(
+        "--drill",
+        action="store_true",
+        help="Run a mandatory empty-directory restore drill in an isolated temp dir (verify + real extract + auto-cleanup).",
+    )
     parser.add_argument(
         "--execute",
         "--yes",
@@ -365,8 +400,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"  ERROR: {err}")
             return 0 if ok else 2
 
+        if args.drill:
+            cats = [c.strip() for c in args.categories.split(",") if c.strip()] if args.categories else None
+            code, report = drill_restore(backup_path, categories=cats)
+            if args.json:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+            else:
+                if code == 0:
+                    print(f"[RESTORE DRILL: PASSED] {report.get('snapshot_id')}")
+                    print(
+                        f"Verified & Restored to Empty Dir : {report['restored_to_empty_dir']} files "
+                        "(post-write SHA-256 checked, temp dir cleaned)"
+                    )
+                else:
+                    print("[RESTORE DRILL: FAILED]")
+                    for err in report.get("details", {}).get("verification", {}).get("errors", []):
+                        print(f"  ERROR: {err}")
+            return code
+
         if not args.target:
-            print("ERROR: --target is required unless --verify-only is specified.", file=sys.stderr)
+            print("ERROR: --target is required unless --verify-only or --drill is specified.", file=sys.stderr)
             return 1
 
         cats = [c.strip() for c in args.categories.split(",") if c.strip()] if args.categories else None
