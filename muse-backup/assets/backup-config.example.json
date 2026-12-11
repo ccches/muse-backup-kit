@@ -1,23 +1,15 @@
 {
   "workspace": "",
   "output_dir": "./muse-backups",
+  "profile": "core",
+  "include_opt_in": [],
   "formats": ["zip"],
   "secret_mode": "redact",
   "max_file_mb": 25,
-  "include_categories": [
-    "core_identity",
-    "memory",
-    "skills",
-    "automations",
-    "configs",
-    "workspace_files"
-  ],
   "extra_include_globs": [],
   "extra_exclude_globs": [
     "*.mp4",
-    "*.mov",
-    "*.sqlite-wal",
-    "*.sqlite-shm"
+    "*.mov"
   ],
   "destinations": {
     "github": {

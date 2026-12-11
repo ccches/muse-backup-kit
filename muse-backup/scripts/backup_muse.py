@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
-"""Create a secret-safe, SHA-256 verified full snapshot of a Meta Muse workspace.
+"""Create a secret-safe, SHA-256 verified snapshot of a Meta Muse workspace.
 
-Supports outputting .zip, .tar.gz, and/or clean directory snapshots in a single run.
-Never modifies source workspace files; secret redaction applies only to backup copies.
+Safety-first defaults (v1.1):
+- Scope defaults to --profile core (core_identity, memory, skills, automations, configs).
+  Opt-in zones (derived_memory, spaces_code, spaces_data, workspace_files) are skipped unless
+  explicitly added via --include or --profile.
+- Execution defaults to DRY-RUN (approval gate): no files are written until --execute is passed.
+- Captures out-of-filesystem runtime metadata into STATE_INVENTORY.json (Spaces, cron, servers,
+  avatar assets, and manual post-restore checklist).
+- Never modifies source workspace files; secret redaction applies only to backup copies.
+
 Zero external dependencies (Python 3.8+ stdlib only).
 """
 
@@ -13,7 +20,6 @@ import datetime
 import hashlib
 import io
 import json
-import os
 import re
 import shutil
 import sys
@@ -27,14 +33,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from discover_muse import (  # noqa: E402
-    ALL_CATEGORIES,
-    DiscoveredFile,
-    ExcludedFile,
+    BACKUP_PROFILES,
     find_workspace,
+    resolve_categories,
     scan_workspace,
 )
+from inventory_runtime import build_state_inventory  # noqa: E402
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 
 # Ordered secret detection rules: (rule_name, regex, group_index_to_redact_or_0_for_full_match)
 SECRET_PATTERNS: List[Tuple[str, re.Pattern[str], int]] = [
@@ -110,7 +116,6 @@ def scan_and_redact(raw: bytes, secret_mode: str) -> Tuple[bytes, List[Dict[str,
         if not matches:
             continue
 
-        # Process from right to left so offsets stay valid when redacting
         valid_matches = []
         for m in matches:
             secret_val = m.group(group_idx)
@@ -145,7 +150,7 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def build_restore_note(manifest: Dict[str, object]) -> str:
+def build_restore_note(manifest: Dict[str, object], state_inventory: Dict[str, object]) -> str:
     created = manifest["created_at_utc"]
     ws = manifest["source_workspace"]
     stats = manifest["summary"]
@@ -156,6 +161,7 @@ def build_restore_note(manifest: Dict[str, object]) -> str:
         "",
         f"- **Created (UTC):** `{created}`",
         f"- **Source Workspace:** `{ws}`",
+        f"- **Backup Profile:** `{manifest['profile']}` ({', '.join(manifest['selected_categories'])})",
         f"- **Files Backed Up:** {stats['total_files']} ({stats['total_bytes']} bytes)",
         f"- **Secret Mode:** `{sec['secret_mode']}`",
         f"- **Credential Files Excluded:** {sec['excluded_credential_files']}",
@@ -166,6 +172,29 @@ def build_restore_note(manifest: Dict[str, object]) -> str:
     ]
     for cat, count in stats["by_category"].items():
         lines.append(f"- `{cat}`: {count} files")
+
+    skipped_zones = stats.get("skipped_opt_in_zones", {})
+    if skipped_zones:
+        lines.extend(["", "## Opt-In Zones Skipped by Profile", ""])
+        for zone, info in skipped_zones.items():
+            lines.append(f"- `{zone}`: {info['count']} files ({info['total_bytes']} bytes)")
+
+    lines.extend(["", "## Out-of-Filesystem State Summary (`STATE_INVENTORY.json`)", ""])
+    lines.append(f"- **Spaces Detected:** {len(state_inventory['spaces'])}")
+    for sp in state_inventory["spaces"]:
+        db_str = f", DBs: {', '.join(d['rel_path'] for d in sp['databases'])}" if sp["databases"] else ""
+        lines.append(f"  - `{sp['root_dir']}` ({sp['code_files']} code files{db_str})")
+
+    cron = state_inventory["cron_and_routines"]
+    lines.append(
+        f"- **Cron / Routines:** {len(cron['workspace_files'])} workspace file(s), "
+        f"system crontab `{cron['system_crontab']['status']}` ({len(cron['system_crontab']['entries'])} entries)"
+    )
+    srv = state_inventory["running_servers"]
+    lines.append(
+        f"- **Listening Servers:** {len(srv['listening_ports'])} ({srv['status']})"
+    )
+    lines.append(f"- **Local Avatar Assets:** {len(state_inventory['avatar_assets'])}")
 
     lines.extend(
         [
@@ -182,9 +211,12 @@ def build_restore_note(manifest: Dict[str, object]) -> str:
             "# 3. Execute restore (auto-creates .muse-pre-restore-* safety copy)",
             "python3 scripts/restore_muse.py --backup <this-backup-path> --target <workspace>",
             "",
-            "# Optional: restore only persona and memory files",
+            "# Optional: restore only persona and curated memory",
             "python3 scripts/restore_muse.py --backup <this-backup-path> --target <workspace> --categories core_identity,memory",
             "```",
+            "",
+            "After restoring files, review `STATE_INVENTORY.json` to reconnect OAuth connectors, "
+            "restore excluded credentials, verify Muse avatar/voice settings, and re-enable cron/Space servers.",
             "",
         ]
     )
@@ -204,6 +236,7 @@ def write_dir_snapshot(
     dest_dir: Path,
     payloads: List[Tuple[str, bytes]],
     manifest_bytes: bytes,
+    state_bytes: bytes,
     note_bytes: bytes,
 ) -> Path:
     if dest_dir.exists():
@@ -212,6 +245,7 @@ def write_dir_snapshot(
     files_root.mkdir(parents=True, exist_ok=True)
 
     (dest_dir / "MANIFEST.json").write_bytes(manifest_bytes)
+    (dest_dir / "STATE_INVENTORY.json").write_bytes(state_bytes)
     (dest_dir / "RESTORE_NOTE.md").write_bytes(note_bytes)
 
     for rel_posix, data in payloads:
@@ -226,11 +260,13 @@ def write_zip_snapshot(
     zip_path: Path,
     payloads: List[Tuple[str, bytes]],
     manifest_bytes: bytes,
+    state_bytes: bytes,
     note_bytes: bytes,
 ) -> Path:
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         zf.writestr("MANIFEST.json", manifest_bytes)
+        zf.writestr("STATE_INVENTORY.json", state_bytes)
         zf.writestr("RESTORE_NOTE.md", note_bytes)
         for rel_posix, data in payloads:
             zf.writestr(f"files/{rel_posix}", data)
@@ -241,6 +277,7 @@ def write_targz_snapshot(
     tar_path: Path,
     payloads: List[Tuple[str, bytes]],
     manifest_bytes: bytes,
+    state_bytes: bytes,
     note_bytes: bytes,
 ) -> Path:
     tar_path.parent.mkdir(parents=True, exist_ok=True)
@@ -255,6 +292,7 @@ def write_targz_snapshot(
 
     with tarfile.open(tar_path, "w:gz") as tf:
         _add_bytes(tf, "MANIFEST.json", manifest_bytes)
+        _add_bytes(tf, "STATE_INVENTORY.json", state_bytes)
         _add_bytes(tf, "RESTORE_NOTE.md", note_bytes)
         for rel_posix, data in payloads:
             _add_bytes(tf, f"files/{rel_posix}", data)
@@ -265,23 +303,29 @@ def run_backup(
     workspace: Path,
     output_dir: Path,
     formats: Sequence[str],
+    profile: str = "core",
+    selected_categories: Optional[Sequence[str]] = None,
     secret_mode: str = "redact",
     max_file_mb: float = 25.0,
-    include_categories: Optional[Sequence[str]] = None,
     extra_include_globs: Sequence[str] = (),
     extra_exclude_globs: Sequence[str] = (),
     dir_name: Optional[str] = None,
-    dry_run: bool = False,
+    execute: bool = False,
+    probe_runtime: bool = True,
 ) -> Tuple[int, Dict[str, object]]:
+    cats = list(selected_categories) if selected_categories is not None else resolve_categories(profile=profile)
+
     # Prevent recursively backing up output_dir if it sits inside workspace
     included, excluded = scan_workspace(
         workspace=workspace,
         max_file_mb=max_file_mb,
-        include_categories=include_categories,
+        include_categories=cats,
         extra_include_globs=extra_include_globs,
         extra_exclude_globs=extra_exclude_globs,
         exclude_paths=[output_dir],
     )
+
+    state_inventory = build_state_inventory(workspace, probe_runtime=probe_runtime)
 
     payloads: List[Tuple[str, bytes]] = []
     manifest_files: List[Dict[str, object]] = []
@@ -314,6 +358,7 @@ def run_backup(
         return 2, {
             "status": "aborted_secrets_detected",
             "workspace": str(workspace),
+            "profile": profile,
             "secret_findings": all_secret_findings,
         }
 
@@ -321,20 +366,38 @@ def run_backup(
     stamp = now_utc.strftime("%Y%m%d-%H%M%S")
     cred_excluded = [e for e in excluded if e.reason == "credential_file"]
 
+    skipped_opt_in: Dict[str, Dict[str, object]] = {}
+    for e in excluded:
+        if e.reason.startswith("opt_in_zone_skipped:") and e.category:
+            bucket = skipped_opt_in.setdefault(
+                e.category, {"count": 0, "total_bytes": 0, "sample_files": []}
+            )
+            bucket["count"] += 1
+            bucket["total_bytes"] += e.size
+            if len(bucket["sample_files"]) < 5:
+                bucket["sample_files"].append(e.rel_path)
+
+    state_bytes = (json.dumps(state_inventory, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
     manifest: Dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
         "created_at_utc": now_utc.isoformat(),
         "snapshot_id": f"muse-backup-{stamp}",
         "source_workspace": str(workspace),
+        "profile": profile,
+        "selected_categories": cats,
+        "state_inventory_sha256": sha256_bytes(state_bytes),
         "summary": {
             "total_files": len(manifest_files),
             "total_bytes": sum(int(f["size"]) for f in manifest_files),
             "by_category": category_counts,
             "excluded_files": len(excluded),
+            "skipped_opt_in_zones": skipped_opt_in,
         },
         "security": {
             "secret_mode": secret_mode,
             "excluded_credential_files": len(cred_excluded),
+            "excluded_credential_paths": [e.rel_path for e in cred_excluded],
             "findings": all_secret_findings,
         },
         "files": manifest_files,
@@ -345,46 +408,89 @@ def run_backup(
     }
 
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    note_bytes = build_restore_note(manifest).encode("utf-8")
+    note_bytes = build_restore_note(manifest, state_inventory).encode("utf-8")
 
     artifacts: List[Dict[str, str]] = []
-    if not dry_run:
+    if execute:
         output_dir.mkdir(parents=True, exist_ok=True)
         for fmt in formats:
             if fmt == "zip":
                 p = write_zip_snapshot(
-                    output_dir / f"muse-backup-{stamp}.zip", payloads, manifest_bytes, note_bytes
+                    output_dir / f"muse-backup-{stamp}.zip",
+                    payloads,
+                    manifest_bytes,
+                    state_bytes,
+                    note_bytes,
                 )
                 artifacts.append({"format": "zip", "path": str(p)})
             elif fmt == "tar.gz":
                 p = write_targz_snapshot(
-                    output_dir / f"muse-backup-{stamp}.tar.gz", payloads, manifest_bytes, note_bytes
+                    output_dir / f"muse-backup-{stamp}.tar.gz",
+                    payloads,
+                    manifest_bytes,
+                    state_bytes,
+                    note_bytes,
                 )
                 artifacts.append({"format": "tar.gz", "path": str(p)})
             elif fmt == "dir":
                 folder = dir_name or f"muse-backup-{stamp}"
                 p = write_dir_snapshot(
-                    output_dir / folder, payloads, manifest_bytes, note_bytes
+                    output_dir / folder,
+                    payloads,
+                    manifest_bytes,
+                    state_bytes,
+                    note_bytes,
                 )
                 artifacts.append({"format": "dir", "path": str(p)})
             else:
                 raise ValueError(f"Unsupported format: {fmt}")
 
     result = {
-        "status": "dry_run" if dry_run else "success",
+        "status": "success" if execute else "dry_run",
+        "executed": execute,
         "snapshot_id": manifest["snapshot_id"],
         "workspace": str(workspace),
+        "profile": profile,
+        "selected_categories": cats,
         "artifacts": artifacts,
         "summary": manifest["summary"],
         "security": manifest["security"],
+        "state_inventory_summary": {
+            "spaces_count": len(state_inventory["spaces"]),
+            "space_databases": [
+                db["rel_path"]
+                for sp in state_inventory["spaces"]
+                for db in sp["databases"]
+            ],
+            "workspace_cron_files": len(state_inventory["cron_and_routines"]["workspace_files"]),
+            "system_crontab_status": state_inventory["cron_and_routines"]["system_crontab"]["status"],
+            "listening_servers": len(state_inventory["running_servers"]["listening_ports"]),
+            "avatar_assets": len(state_inventory["avatar_assets"]),
+        },
     }
     return 0, result
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Create a full backup snapshot of a Meta Muse workspace.")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Create a secret-safe backup snapshot of a Meta Muse workspace. "
+            "Runs in DRY-RUN preview mode by default; pass --execute to write files."
+        )
+    )
     parser.add_argument("--workspace", help="Path to Muse workspace (auto-discovered if omitted).")
     parser.add_argument("--output", help="Output directory for backup artifacts (default: ./muse-backups).")
+    parser.add_argument(
+        "--profile",
+        choices=tuple(BACKUP_PROFILES.keys()),
+        default=None,
+        help="Scope preset: core (default), core+spaces, or full.",
+    )
+    parser.add_argument(
+        "--include",
+        help="Comma-separated opt-in zones to add (derived_memory,spaces_code,spaces_data,workspace_files).",
+    )
+    parser.add_argument("--categories", help="Explicit comma-separated category override.")
     parser.add_argument(
         "--format",
         default=None,
@@ -398,9 +504,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="How to handle inline secrets detected in text files (default: redact).",
     )
     parser.add_argument("--max-file-mb", type=float, default=None, help="Skip files larger than N MB.")
-    parser.add_argument("--categories", help="Comma-separated categories to include.")
     parser.add_argument("--config", help="Path to optional backup-config JSON file.")
-    parser.add_argument("--dry-run", action="store_true", help="Preview backup without writing files.")
+    parser.add_argument(
+        "--execute",
+        "--yes",
+        dest="execute",
+        action="store_true",
+        help="Actually write backup artifacts (default without this flag is dry-run preview).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Explicit dry-run preview (overrides --execute; also the default behavior).",
+    )
+    parser.add_argument(
+        "--skip-runtime-probes",
+        action="store_true",
+        help="Skip OS-level probes (crontab/ss/lsof) when building STATE_INVENTORY.json.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
@@ -408,7 +529,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cfg = load_config(args.config)
         ws_arg = args.workspace or (cfg.get("workspace") or None)
         workspace, _, _ = find_workspace(str(ws_arg) if ws_arg else None)
-    except (FileNotFoundError, json.JSONDecodeError) as exc:
+
+        profile = args.profile or str(cfg.get("profile") or "core")
+        opt_in_list = (
+            [z.strip() for z in args.include.split(",") if z.strip()]
+            if args.include
+            else [str(z) for z in cfg.get("include_opt_in", [])]
+        )
+        explicit_cats = (
+            [c.strip() for c in args.categories.split(",") if c.strip()]
+            if args.categories
+            else ([str(c) for c in cfg["include_categories"]] if cfg.get("include_categories") else None)
+        )
+        selected_categories = resolve_categories(
+            profile=profile,
+            include_opt_in=opt_in_list,
+            explicit_categories=explicit_cats,
+        )
+    except (FileNotFoundError, json.JSONDecodeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -430,28 +568,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     secret_mode = args.secret_mode or str(cfg.get("secret_mode") or "redact")
     max_file_mb = args.max_file_mb if args.max_file_mb is not None else float(cfg.get("max_file_mb", 25.0))
-
-    if args.categories:
-        categories = [c.strip() for c in args.categories.split(",") if c.strip()]
-    elif cfg.get("include_categories"):
-        categories = [str(c) for c in cfg["include_categories"]]
-    else:
-        categories = list(ALL_CATEGORIES)
-
     extra_includes = [str(x) for x in cfg.get("extra_include_globs", [])]
     extra_excludes = [str(x) for x in cfg.get("extra_exclude_globs", [])]
+
+    execute = bool(args.execute) and not bool(args.dry_run)
 
     code, result = run_backup(
         workspace=workspace,
         output_dir=output_dir,
         formats=formats,
+        profile=profile if not explicit_cats else "custom",
+        selected_categories=selected_categories,
         secret_mode=secret_mode,
         max_file_mb=max_file_mb,
-        include_categories=categories,
         extra_include_globs=extra_includes,
         extra_exclude_globs=extra_excludes,
         dir_name=args.dir_name,
-        dry_run=args.dry_run,
+        execute=execute,
+        probe_runtime=not args.skip_runtime_probes,
     )
 
     if args.json:
@@ -463,15 +597,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"  - {f['rel_path']}:{f['line']} [{f['rule']}]")
             print("Re-run with --secret-mode redact to mask secrets safely in the backup copy.")
         else:
-            mode_label = "DRY RUN" if args.dry_run else "BACKUP COMPLETE"
+            mode_label = "BACKUP COMPLETE" if execute else "DRY RUN (NO FILES WRITTEN)"
             print(f"[{mode_label}] {result['snapshot_id']}")
             print(f"Source Workspace : {result['workspace']}")
+            print(f"Profile          : {result['profile']} ({', '.join(result['selected_categories'])})")
             summary = result["summary"]
             print(f"Files Included   : {summary['total_files']} ({summary['total_bytes']} bytes)")
             print(f"Files Excluded   : {summary['excluded_files']}")
             if summary["by_category"]:
                 cats = ", ".join(f"{k}={v}" for k, v in summary["by_category"].items())
                 print(f"Categories       : {cats}")
+            skipped = summary.get("skipped_opt_in_zones", {})
+            if skipped:
+                print("Skipped Opt-In Zones (pass --include <zone> to add):")
+                for zone, info in skipped.items():
+                    print(f"  - {zone}: {info['count']} files ({info['total_bytes']} bytes)")
             sec = result["security"]
             print(
                 f"Security         : mode={sec['secret_mode']}, "
@@ -483,8 +623,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"  * {finding['rel_path']}:{finding['line']} "
                     f"[{finding['rule']}] -> {finding['action']}"
                 )
-            for art in result["artifacts"]:
-                print(f"Artifact ({art['format']}) : {art['path']}")
+            st = result["state_inventory_summary"]
+            print(
+                f"Runtime State    : spaces={st['spaces_count']} "
+                f"(dbs={len(st['space_databases'])}), "
+                f"cron_files={st['workspace_cron_files']} (crontab={st['system_crontab_status']}), "
+                f"servers={st['listening_servers']}, avatars={st['avatar_assets']}"
+            )
+            if execute:
+                for art in result["artifacts"]:
+                    print(f"Artifact ({art['format']}) : {art['path']}")
+            else:
+                print()
+                print("DRY RUN ONLY — review the plan above and re-run with --execute to write the backup.")
 
     return code
 

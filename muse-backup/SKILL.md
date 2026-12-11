@@ -1,117 +1,127 @@
 ---
 name: muse-backup
 description: >-
-  Full-snapshot backup, verification, and restore workflow for Meta Muse personal AI agents
-  (including SOUL.md, IDENTITY.md, USER.md, MEMORY.md, AGENTS.md, TOOLS.md, memory/ history,
-  custom skills/, routines/automations, and workspace scripts). Automatically filters caches
-  and sensitive credentials, generates SHA-256 manifests, and lets the user choose one or more
-  backup destinations (downloadable zip/tar.gz archive, private GitHub repository, connected
-  cloud storage/notes like Google Drive or Notion, or local directory). Use when the user asks
-  to back up, snapshot, export, migrate, or restore their Muse persona, memory, or skills.
+  Secret-safe backup, runtime state inventory, SHA-256 verification, and restore workflow for
+  Meta Muse personal AI agents. Understands real Muse Secure VM layout (SOUL.md, IDENTITY.md,
+  USER.md, MEMORY.md, AGENTS.md, TOOLS.md, memory/, custom-skills/, cron.d/, ts-spaces/),
+  defaults to a clean core profile plus explicit opt-in zones and a dry-run approval gate,
+  captures out-of-filesystem state (Spaces, cron, servers, avatar/OAuth checklist), and supports
+  multiple user-selected destinations (zip/tar.gz archive, private GitHub repo, cloud connectors,
+  or local directory). Use when the user asks to back up, snapshot, export, migrate, or restore
+  their Muse persona, memory, skills, or state.
 license: MIT
 metadata:
-  author: user
-  version: "1.0.0"
+  author: ccches
+  version: "1.1.0"
   compatibility: "Meta Muse Secure VM, Agent Skills compatible runtimes (Python 3.8+ stdlib only)"
 ---
 
-# Muse Full Backup & Restore (`muse-backup`)
+# Muse Backup & Restore (`muse-backup`)
 
-Create verifiable, secret-safe full snapshots of a Meta Muse workspace—covering persona, long-term memory, custom skills, automations, and helper scripts—and restore or migrate them cleanly.
+Create verifiable, secret-safe snapshots of a Meta Muse workspace—using a **Core + Opt-In** scope model, a **dry-run approval gate by default**, and an **out-of-filesystem runtime state inventory** (`STATE_INVENTORY.json`).
 
-> **Why this skill exists:** Standard account exports typically omit live agent state such as `SOUL.md`, `MEMORY.md`, `memory/` journals, and custom `skills/`. This skill snapshots the live workspace directly with integrity verification.
+> **Why this skill exists:** Standard account exports typically omit live agent state such as `SOUL.md`, `MEMORY.md`, `custom-skills/`, and `cron.d/`, while naive full-directory tarballs sweep in derived memory indexes, Spaces' `app.db`, and credential files. This skill separates core state from opt-in zones and verifies every file with SHA-256.
 
 ---
 
 ## Mode Selection
 
-Determine whether the user wants to **Backup**, **Verify**, or **Restore**:
+Determine whether the user wants to **Backup**, **Inventory**, **Verify**, or **Restore**:
 - **Backup** ("备份我的 Muse", "backup muse", "export soul and memory"): Follow [Backup Workflow](#backup-workflow).
+- **Runtime Inventory only** ("盘点我的 Spaces / cron / 运行状态"): Run `python3 scripts/inventory_runtime.py`.
+- **Verify** ("校验备份", "check backup integrity"): Run `python3 scripts/restore_muse.py --backup <path> --verify-only`.
 - **Restore / Migrate** ("恢复 Muse", "migrate to new Muse", "restore backup"): Follow [Restore Workflow](#restore-workflow) and [references/restore-guide.md](./references/restore-guide.md).
-- **Verify** ("校验备份", "check backup integrity"): Run `restore_muse.py --verify-only`.
 
 ---
 
-## Backup Workflow
+## Scope Model: Core (Default) + Opt-In Zones
 
-### Step 1: Discover the Muse Workspace
+By default (`--profile core`), only clean, portable core agent state is included:
 
-Run the discovery script to locate the workspace root and inventory all backup candidates without modifying any files:
+| Zone | Default? | What It Covers |
+| :--- | :--- | :--- |
+| `core_identity` | **Core (Included)** | `SOUL.md`, `IDENTITY.md`, `USER.md`, `AGENTS.md`, `TOOLS.md`, `HEARTBEAT.md`, `BOOTSTRAP.md` |
+| `memory` | **Core (Included)** | `MEMORY.md` and human-authored markdown logs under `memory/`, `journal/`, `notes/` |
+| `skills` | **Core (Included)** | `custom-skills/`, `skills/`, `.agents/skills/`, `.muse/skills/` |
+| `automations` | **Core (Included)** | `cron.d/`, `routines/`, `automations/`, `cron/`, `schedules/`, `workflows/`, `hooks/` |
+| `configs` | **Core (Included)** | Non-secret config files under `config/`, `.agents/rules/`, top-level JSON/YAML/TOML |
+| `derived_memory` | Opt-in (`--include`) | Derived memory caches/indexes/embeddings (`memory/derived/`, `memory/index/`, `*.faiss`, `memory.db`) |
+| `spaces_code` | Opt-in (`--include`) | Muse Spaces source code (`ts-spaces/`, `spaces/`) excluding databases & build caches |
+| `spaces_data` | Opt-in (`--include`) | Space databases & runtime data (`app.db`, `*.sqlite*`, `ts-spaces/*/data/`) |
+| `workspace_files` | Opt-in (`--include`) | Other miscellaneous workspace files/scripts |
+
+**Always excluded (security & hygiene):** `.env`, `api-key*`, `api_key*`, `*.pem`, `*.key`, `id_rsa*`, `*credential*`, `secret*`, `token*`, `node_modules/`, `__pycache__/`, `.venv/`, `.git/`, `.next/`, `dist/`, lockfiles, and previous backup archives.
+
+---
+
+## Backup Workflow (Approval-Gated)
+
+### Step 1: Run Default Dry-Run Preview & State Inventory
+
+`scripts/backup_muse.py` **runs in DRY-RUN mode by default** (writes zero files until `--execute` is passed). Run it first to inspect the exact scope, skipped opt-in zones, secret scan results, and runtime state:
 
 ```bash
-python3 scripts/discover_muse.py --json
+python3 scripts/backup_muse.py --json
 ```
 
-If the workspace lives in a non-standard directory, pass `--workspace <path>`.
+If the workspace is at a non-standard path, pass `--workspace <path>`. For a deeper filesystem breakdown or standalone runtime probe, you may also run:
+- `python3 scripts/discover_muse.py`
+- `python3 scripts/inventory_runtime.py`
 
-Summarize the discovered inventory concisely for the user:
-- **Core Identity & Rules**: `SOUL.md`, `IDENTITY.md`, `USER.md`, `MEMORY.md`, `AGENTS.md`, `TOOLS.md`, `HEARTBEAT.md`, etc.
-- **Memory History**: files under `memory/` (or `memories/`, `journal/`).
-- **Custom Skills**: installed skills under `skills/` or `.agents/skills/`.
-- **Automations & Configs**: routines, schedules, workflows, non-secret configs.
-- **Excluded Automatically**: caches (`node_modules`, `__pycache__`, `.venv`, `.git`), oversized binaries, and credential files (`.env`, `*.pem`, `*.key`, etc.).
+### Step 2: Approval Gate — Confirm Scope, Opt-In Zones & Destination(s)
 
-If **no** core `.md` files are found on disk (for example, when running in a restricted chat surface without VM filesystem access), fall back to asking Muse to inspect its active system files via available tools or UI and compile them manually into a snapshot bundle.
+Present the dry-run summary concisely to the user and ask them to confirm before writing anything:
 
-### Step 2: Let the User Choose Backup Destination(s)
+1. **Scope confirmation**:
+   - Confirm `--profile core` (default), or ask whether to add any detected opt-in zones (e.g., `--include spaces_code`, `--include spaces_data`, `--include derived_memory`, `--include workspace_files`, or `--profile core+spaces` / `--profile full`).
+   - Flag any detected Space `app.db` files and advise stopping the Space server before snapshotting `spaces_data` if they choose to opt in.
+2. **Backup destination(s) (multi-select)**:
+   - **Archive Download (`.zip` or `.tar.gz`)** — Timestamped archive for offline download.
+   - **GitHub Private Repository** — Clean `dir` snapshot pushed to a verified **private** repo for git diff history.
+   - **Connected Cloud Storage / Notes** — Upload via active connector (Google Drive, Notion, etc.).
+   - **Custom Local Directory** — Write clean snapshot tree to a specified folder.
+3. **Secret handling mode**:
+   - `redact` (recommended default — masks inline API keys/tokens in the backup copy without modifying source files), `warn` (local encrypted use only), or `strict` (abort on any inline secret).
 
-Unless the user already specified a destination (or saved a default in `backup-config.json`), **always ask the user to choose one or more targets**:
+### Step 3: Execute Approved Backup
 
-1. **Archive Download (`.zip` or `.tar.gz`)** — Package a timestamped archive for direct download or attachment export. *(Best for quick offline backup)*
-2. **GitHub Private Repository** — Sync an uncompressed directory snapshot to a **private** GitHub repo for version history and line-by-line diffs. *(Never push to a public repo!)*
-3. **Connected Cloud Storage / Notes** — Upload the archive or structured markdown files to a connected service (e.g., Google Drive folder, Notion database/page, Dropbox).
-4. **Custom Directory Snapshot** — Write a clean snapshot tree to a specific path (e.g., synced folder or Obsidian vault).
-
-Also confirm if they want:
-- **Secret handling mode**: `redact` (recommended default for cloud/GitHub — masks inline API keys/tokens in the backup copy without editing originals), `warn` (keep intact for local-only encrypted storage), or `strict` (abort if any secret pattern is found).
-- **Optional recurring schedule**: Offer to set up a weekly/daily automated backup routine after the first manual run succeeds.
-
-### Step 3: Build the Snapshot
-
-Run `scripts/backup_muse.py` using the chosen format(s). Multiple formats can be generated in a single pass (comma-separated: `zip`, `tar.gz`, `dir`).
+Only after user approval, pass `--execute` along with the chosen profile/opt-in zones and output format(s):
 
 ```bash
-# Example A: Timestamped zip archive (default safe redaction)
+# Example A: Default core profile -> zip archive
 python3 scripts/backup_muse.py \
   --workspace "<detected-workspace>" \
   --output "<output-dir>" \
+  --profile core \
   --format zip \
-  --secret-mode redact
+  --secret-mode redact \
+  --execute
 
-# Example B: Both zip archive AND clean directory (for GitHub push)
+# Example B: Core + Spaces source code (still excluding app.db) -> zip + clean dir for GitHub
 python3 scripts/backup_muse.py \
   --workspace "<detected-workspace>" \
   --output "<output-dir>" \
+  --profile core \
+  --include spaces_code \
   --format zip,dir \
-  --secret-mode redact
+  --secret-mode redact \
+  --execute
 ```
 
-Optional flags:
-- `--config <path>`: Load custom include/exclude rules (see [assets/backup-config.example.json](./assets/backup-config.example.json)).
-- `--max-file-mb <N>`: Skip individual binary/data files larger than `N` MB (default `25`).
-- `--categories <list>`: Limit to specific buckets (`core_identity,memory,skills,automations,configs,workspace_files`).
-- `--dry-run`: Preview included, excluded, and secret-flagged files without writing anything.
+Every snapshot contains:
+- `MANIFEST.json` — SHA-256 digests for every backed-up file + `STATE_INVENTORY.json`, exclusions, and redaction log
+- `STATE_INVENTORY.json` — Spaces metadata, `cron.d`/crontab inventory, listening servers, local avatar assets, and out-of-band restore checklist
+- `RESTORE_NOTE.md` — Human-readable summary and restore commands
+- `files/` — Preserved relative workspace tree
 
-### Step 4: Deliver to Selected Destination(s)
+### Step 4: Deliver & Verify
 
-Follow the destination-specific checklist in [references/destinations.md](./references/destinations.md):
-- **Archive Download**: Present the generated `.zip` / `.tar.gz` path or attach/export it directly to the user.
-- **GitHub Private Repo**: Verify repository visibility is `private` before pushing; commit the clean `dir` snapshot with a timestamped summary message.
-- **Google Drive / Notion / Cloud Connector**: Upload via the active connector and verify the uploaded file/folder link.
-
-### Step 5: Verify & Report
-
-Verify the generated snapshot before finishing:
-
-```bash
-python3 scripts/restore_muse.py --backup "<artifact-path>" --verify-only
-```
-
-Report a concise completion summary to the user:
-- Snapshot timestamp & artifact location / link(s)
-- File count & total size by category
-- Integrity verification result (`MANIFEST.json` SHA-256 check passed)
-- Security summary: count of excluded credential files and any inline secrets redacted (report file paths and rule types only — **never print raw secret values**)
+1. Deliver the artifact(s) according to [references/destinations.md](./references/destinations.md).
+2. Verify snapshot integrity before reporting completion:
+   ```bash
+   python3 scripts/restore_muse.py --backup "<artifact-path>" --verify-only
+   ```
+3. Report a concise summary: snapshot ID, active profile/opt-in zones, file counts & size, SHA-256 verification status, excluded credential count, inline secret redactions (paths + rule names only — **never echo raw secret values**), and out-of-band items recorded in `STATE_INVENTORY.json`.
 
 ---
 
@@ -119,26 +129,27 @@ Report a concise completion summary to the user:
 
 Read [references/restore-guide.md](./references/restore-guide.md) before restoring. Always follow this safety sequence:
 
-1. **Verify integrity first**:
+1. **Verify integrity first** (verifies all files + `STATE_INVENTORY.json` SHA-256):
    ```bash
    python3 scripts/restore_muse.py --backup "<backup-path>" --verify-only
    ```
-2. **Dry-run against target workspace** to inspect additions and overwrites:
+2. **Dry-run against target workspace**:
    ```bash
    python3 scripts/restore_muse.py --backup "<backup-path>" --target "<target-workspace>" --dry-run
    ```
-3. **Confirm with the user** before overwriting any existing `SOUL.md`, `MEMORY.md`, or `skills/`.
-4. **Execute restore** (automatically creates a `.muse-pre-restore-<timestamp>/` safety copy of overwritten files):
+3. **Confirm with the user** before overwriting any existing files.
+4. **Execute restore** (automatically saves overwritten originals into `.muse-pre-restore-<timestamp>/`):
    ```bash
    python3 scripts/restore_muse.py --backup "<backup-path>" --target "<target-workspace>"
    ```
-   Use `--categories core_identity,memory` if the user only wants to restore persona and memories without touching skills or scripts.
+   Use `--categories core_identity,memory` for selective persona/memory-only restore.
+5. **Review `STATE_INVENTORY.json`** with the user to handle out-of-band items (Muse UI avatar/voice, OAuth Connectors, excluded secrets, re-registering cron/loops, and restarting Space servers).
 
 ---
 
 ## Safety Guardrails
 
-- **Never modify source files** during backup; redaction applies strictly to the copied backup payload.
-- **Never push to a public GitHub repository** — `MEMORY.md` and `USER.md` contain personal information even after API-key redaction. Always verify `private: true` before pushing.
-- **Never echo secret values** in chat output, logs, or commit messages.
-- **Always confirm before destructive restore** and keep the pre-restore safety backup enabled by default.
+- **Approval gate first**: Never pass `--execute` until the user has reviewed the dry-run scope (or explicitly requested unattended scheduled backup via a saved config).
+- **Never modify source files** during backup; redaction applies strictly to the copied payload.
+- **Never push to a public GitHub repository** — `MEMORY.md` and `USER.md` contain personal data even after secret redaction. Always verify `isPrivate == true`.
+- **Never echo raw secret values** in chat output, logs, or commit messages.

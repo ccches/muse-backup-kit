@@ -119,6 +119,14 @@ class BackupReader:
             raise ValueError("MANIFEST.json not found inside backup.")
         return json.loads(self._entries["MANIFEST.json"].decode("utf-8"))
 
+    def read_state_inventory(self) -> Optional[Dict[str, object]]:
+        if "STATE_INVENTORY.json" not in self._entries:
+            return None
+        return json.loads(self._entries["STATE_INVENTORY.json"].decode("utf-8"))
+
+    def read_state_inventory_bytes(self) -> Optional[bytes]:
+        return self._entries.get("STATE_INVENTORY.json")
+
     def has_payload(self, rel_path: str) -> bool:
         return f"files/{rel_path}" in self._entries
 
@@ -170,10 +178,19 @@ def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
     if extra_files:
         errors.append(f"Unexpected unlisted files in backup payload: {', '.join(extra_files[:5])}")
 
+    expected_state_sha = manifest.get("state_inventory_sha256")
+    if expected_state_sha:
+        state_bytes = reader.read_state_inventory_bytes()
+        if state_bytes is None:
+            errors.append("Missing STATE_INVENTORY.json referenced by manifest.")
+        elif sha256_bytes(state_bytes) != str(expected_state_sha):
+            errors.append("Checksum mismatch for STATE_INVENTORY.json.")
+
     report = {
         "valid": len(errors) == 0,
         "snapshot_id": manifest.get("snapshot_id"),
         "created_at_utc": manifest.get("created_at_utc"),
+        "has_state_inventory": reader.read_state_inventory_bytes() is not None,
         "verified_files": verified_count,
         "expected_files": len(entries),
         "errors": errors,
@@ -254,6 +271,9 @@ def restore_backup(
             if not skip_verify and sha256_bytes(dest_path.read_bytes()) != expected_sha:
                 raise RuntimeError(f"Post-write verification failed for {rel_path}")
 
+    state_inv = reader.read_state_inventory()
+    out_of_band = state_inv.get("out_of_band_checklist", []) if isinstance(state_inv, dict) else []
+
     result = {
         "status": "dry_run" if dry_run else "restored",
         "snapshot_id": manifest.get("snapshot_id"),
@@ -269,6 +289,7 @@ def restore_backup(
         "create": plan_create,
         "overwrite": plan_overwrite,
         "unchanged": plan_unchanged,
+        "out_of_band_checklist": out_of_band,
     }
     return 0, result
 
@@ -347,6 +368,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print("Created files:")
                 for p in result["create"][:20]:
                     print(f"  + {p}")
+            checklist = result.get("out_of_band_checklist") or []
+            if checklist and not args.dry_run:
+                print()
+                print("Out-of-Band Post-Restore Checklist (from STATE_INVENTORY.json):")
+                for item in checklist:
+                    print(f"  [!] {item['item']} ({item['status']}): {item['note']}")
 
     return code
 
