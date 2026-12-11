@@ -108,6 +108,10 @@ AUTOMATION_DIRS = {
     "hooks",
 }
 SPACES_DIRS = {"ts-spaces", "spaces", "muse-spaces"}
+USER_DATA_DIRS = {"user"}
+MEDIA_DIRS = {"imagine_media", "media", "uploads"}
+AVATAR_DIRS = {"avatars"}
+RESEARCH_DIRS = {"research"}
 CONFIG_DIRS = {"config", "configs"}
 CONFIG_EXTENSIONS = {".json", ".yaml", ".yml", ".toml", ".ini", ".cfg"}
 
@@ -326,6 +330,10 @@ OPT_IN_CATEGORIES = (
     "derived_memory",
     "spaces_code",
     "spaces_data",
+    "user_data",
+    "media",
+    "avatars",
+    "research",
     "workspace_files",
 )
 
@@ -608,6 +616,16 @@ def _classify_logical_parts(parts_l: Sequence[str], rel_posix: str) -> str:
             return "spaces_data"
         return "spaces_code"
 
+    # Dedicated selectable opt-in zones (previously lumped into workspace_files)
+    if parts_l[0] in USER_DATA_DIRS:
+        return "user_data"
+    if parts_l[0] in MEDIA_DIRS:
+        return "media"
+    if parts_l[0] in AVATAR_DIRS:
+        return "avatars"
+    if parts_l[0] in RESEARCH_DIRS:
+        return "research"
+
     # Standalone runtime DB files outside Spaces are never core config
     if _is_db_file(filename_l, rel_posix):
         return "workspace_files"
@@ -803,6 +821,7 @@ def summarize_inventory(
             }
 
     skipped_opt_in: Dict[str, Dict[str, object]] = {}
+    oversized_files: List[Dict[str, object]] = []
     cred_count = 0
     public_excluded: List[Dict[str, object]] = []
     for e in excluded:
@@ -812,6 +831,8 @@ def summarize_inventory(
                 public_excluded.append(asdict(e))
             continue
         public_excluded.append(asdict(e))
+        if e.reason.startswith("exceeds_max_size_"):
+            oversized_files.append(asdict(e))
         if e.reason.startswith("opt_in_zone_skipped:") and e.category:
             bucket = skipped_opt_in.setdefault(
                 e.category, {"count": 0, "total_bytes": 0, "sample_files": []}
@@ -832,6 +853,7 @@ def summarize_inventory(
         "total_included_bytes": sum(f.size for f in included),
         "total_excluded_files": len(excluded),
         "excluded_credential_files": cred_count,
+        "skipped_oversized_files": oversized_files,
         "categories": by_category,
         "skipped_opt_in_zones": skipped_opt_in,
         "excluded": public_excluded,
@@ -887,6 +909,13 @@ def print_human_report(summary: Dict[str, object]) -> None:
             print(
                 f"  - {zone:<16} {info['count']:>4} files  ({_human_size(info['total_bytes'])})  e.g. {samples}"
             )
+
+    oversized = summary.get("skipped_oversized_files") or []
+    if oversized:
+        print()
+        print("WARNING — Oversized Files Skipped (increase --max-file-mb to include):")
+        for item in oversized[:15]:
+            print(f"  ! {item['rel_path']}  ({_human_size(int(item['size']))}, {item['reason']})")
 
     cred_count = int(summary.get("excluded_credential_files", 0))
     hard_excluded = [

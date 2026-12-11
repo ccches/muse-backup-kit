@@ -1,11 +1,11 @@
 # Muse Backup Kit (`muse-backup-kit`)
 
-一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **核心状态安全备份、校验与恢复工具包**（`v1.4.0`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
+一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **核心状态安全备份、校验与恢复工具包**（`v1.5.0`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
 
 > **重要范围说明（先看这一条，避免误解）**
 > 本工具默认采用 **`--profile core`（核心包）**，**不是盲目全盘打包**：
 > * **默认包含**：`SOUL.md`、`IDENTITY.md`、`USER.md`、`PROACTIVE_PREFERENCES.md`、`MEMORY.md`、人工/整理记忆（`memory/`）、`goals/`、`your_files/`、`custom-skills/`、`custom-connectors/`、`cron.d/`、非敏感配置。
-> * **默认不包含（按需加 `--include`）**：Spaces 源码（`--include spaces_code`）、Space 数据库 `app.db`（`--include spaces_data`）、派生记忆库 `memory/bank/` 与 `memory/derived/`（`--include derived_memory`）、普通工作区上传与大媒体文件（`--include workspace_files`）。
+> * **默认不包含（均可单独 `--include` 按需加收）**：Spaces 源码（`spaces_code`）、Space 数据库 `app.db`（`spaces_data`）、派生记忆库 `memory/bank/` 与 `memory/derived/`（`derived_memory`）、`user/`（`user_data`）、`imagine_media/`/`media/`/`uploads/`（`media`）、`avatars/`（`avatars`）、`research/`（`research`）以及其他普通工作区文件（`workspace_files`）。
 > * **永远硬排除**：`.env`、`api-key*`、`*.pem`、`*.key`、`id_rsa*`、`*credential*`、`token*` 等凭据文件（清单中连凭据路径也不泄露）。
 
 ---
@@ -43,10 +43,16 @@ python3 /tmp/muse-backup-kit/muse-backup/scripts/restore_muse.py --backup ./muse
   * `backup_muse.py` 与 `restore_muse.py` 不传 `--execute` 均默认只读 `dry-run`、绝不写盘。
   * `--format dir` 默认拒绝覆盖已有非空目录；`--overwrite-dir` 仅允许替换已有 `MANIFEST.json` 的既有快照目录并保留 `.git/`。
   * 内置 **`restore_muse.py --backup <zip> --drill`** 一键空目录恢复演练：在隔离临时空目录中真实还原并做写入后 SHA-256 逐文件校验，演练完自动清理。
-* **严格隐私与防篡改**：
-  * 每文件 SHA-256 校验 + `STATE_INVENTORY.json` 校验 + 额外文件检测 + 路径穿越防护。
-  * 文本内联密钥扫描默认 `redact` 脱敏（绝不修改源文件），同时支持 `warn` / `strict`；被排除的凭据文件路径**不写入** `MANIFEST.json`。
+* **严格隐私与全规则 + 二进制秘密扫描**：
+  * 每文件 SHA-256 校验 + `STATE_INVENTORY.json` / `tools/restore_muse.py` / `HANDOVER.md` 校验 + 额外文件检测 + 路径穿越防护。
+  * 文本内联密钥扫描覆盖云/AI/Git Token、PEM 私钥、`Authorization: Bearer`、JWT、URL 内嵌凭证、Cookie/Session、裸 `token:`/`secret:`、≥8 位密码、中文「密码/密钥/令牌：…」；并支持**二进制字节级扫描**（`redact` 模式下自动隔离含秘密的二进制文件，绝不静默入包；`strict` 模式下中止）。
+  * 空包保护（0 文件拒绝生成假成功包，退出码 3）、0 core 文件告警、超大文件（>25MB）在摘要中显式点名；同秒重跑 `.zip`/`.tar.gz` 自动追加 `-01` 序号防覆盖。
+  * 每个备份包**离线自包含**内嵌 `tools/restore_muse.py`，并支持 `--handover HANDOVER.md` 把现行 cron、Spaces 用途、待办快照、OAuth/凭证名称重建表一并打入快照。
   * OS 级运行时探针（`crontab -l`、`ss`/`lsof`）默认关闭，迁移交接时按需 `--probe-runtime` 开启。
+* **安全边界与已知限制（透明声明）**：
+  * **无签名哈希威胁模型**：`MANIFEST.json` 的 SHA-256 哈希用于防意外损坏、截断和单边篡改，**不防御**同时改写文件与 `MANIFEST.json` 的主动攻击；如需上传到不可信位置，请先用 GPG/age 外部加密签名。
+  * **文件系统元信息**：空目录、POSIX 可执行位（`chmod +x`）和原文件 `mtime` 不会自动还原。
+  * **私密性**：记忆正文中仍可能包含个人身份、服务器主机名等敏感上下文，备份包始终应按私密文件保管。
 * **配套运行时交接手册**：内置 [runtime-handover.md](./muse-backup/references/runtime-handover.md)，覆盖托管 Spaces（`app.db` 一致性备份）、`cron.d`/`/loop` 防重跑切换、后台服务器端口与 7 步迁移顺序。
 
 ---

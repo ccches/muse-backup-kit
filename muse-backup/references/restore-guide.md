@@ -26,9 +26,13 @@ python3 scripts/restore_muse.py --backup "<path-to-backup>" --verify-only
 What this checks:
 - `MANIFEST.json` exists and is valid JSON.
 - Every file listed in `MANIFEST.json` is present inside `files/` and matches its recorded SHA-256 digest and byte size.
-- `STATE_INVENTORY.json` (if recorded in `MANIFEST.json`) matches its SHA-256 digest.
+- `STATE_INVENTORY.json`, `tools/restore_muse.py` (bundled self-contained restore script), and `HANDOVER.md` (if included) match their recorded SHA-256 digests.
 - No unexpected extra files exist inside `files/`.
 - No path traversal entries (`..`, absolute paths, drive prefixes) exist.
+
+> **Threat Model & Metadata Notes:**
+> - **Unsigned SHA-256:** `MANIFEST.json` detects accidental corruption, truncation, and payload-only tampering, but cannot detect an attacker who modifies both payload files and `MANIFEST.json` simultaneously. Sign or encrypt archives externally (e.g., GPG/age) before storing in untrusted locations.
+> - **Metadata limitations:** Empty directories, POSIX executable bits (`chmod +x`), and original file `mtime` are not preserved automatically. Re-apply `chmod +x` on helper/cron scripts after restore.
 
 ### 2. Dry-Run Against the Target Workspace (Default)
 

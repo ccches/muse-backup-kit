@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Create a secret-safe, SHA-256 verified snapshot of a Meta Muse workspace.
+"""Create a secret-safe, SHA-256 verified, self-contained snapshot of a Meta Muse workspace.
 
-Safety-first defaults (v1.1):
-- Scope defaults to --profile core (core_identity, memory, skills, automations, configs).
-  Opt-in zones (derived_memory, spaces_code, spaces_data, workspace_files) are skipped unless
-  explicitly added via --include or --profile.
+Safety-first defaults (v1.5):
+- Scope defaults to --profile core (core_identity, memory, goals, user_files, skills,
+  connectors, automations, configs). Opt-in zones (derived_memory, spaces_code, spaces_data,
+  user_data, media, avatars, research, workspace_files) are skipped unless opted in.
 - Execution defaults to DRY-RUN (approval gate): no files are written until --execute is passed.
-- Captures out-of-filesystem runtime metadata into STATE_INVENTORY.json (Spaces, cron, servers,
-  avatar assets, and manual post-restore checklist).
-- Never modifies source workspace files; secret redaction applies only to backup copies.
+- Refuses empty (0-file) backups by default (exit code 3 unless --allow-empty).
+- Prevents same-second .zip / .tar.gz overwrite via automatic -01/-02 suffixes, and refuses to
+  overwrite existing non-empty --format dir targets without --overwrite-dir + MANIFEST.json.
+- Text + binary byte-level secret scanning (Bearer, JWT, URL credentials, Cookie/Session, bare
+  token/secret, short passwords >=8 chars, Chinese 密码/密钥/令牌, plus cloud/AI/VCS tokens).
+- Bundles tools/restore_muse.py into every snapshot for offline self-contained restore, and
+  supports optional --handover HANDOVER.md (secret-scanned & SHA-256 verified).
 
 Zero external dependencies (Python 3.8+ stdlib only).
 """
@@ -41,9 +45,10 @@ from discover_muse import (  # noqa: E402
 )
 from inventory_runtime import build_state_inventory  # noqa: E402
 
-SCHEMA_VERSION = "1.3.0"
+SCHEMA_VERSION = "1.5.0"
+REPO_URL = "https://github.com/ccches/muse-backup-kit"
 
-# Ordered secret detection rules: (rule_name, regex, group_index_to_redact_or_0_for_full_match)
+# Ordered text secret detection rules: (rule_name, regex, group_index_to_redact)
 SECRET_PATTERNS: List[Tuple[str, re.Pattern[str], int]] = [
     (
         "PRIVATE_KEY_BLOCK",
@@ -62,11 +67,84 @@ SECRET_PATTERNS: List[Tuple[str, re.Pattern[str], int]] = [
     ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"), 0),
     ("META_ACCESS_TOKEN", re.compile(r"\bEAA[A-Za-z0-9]{30,}\b"), 0),
     (
-        "GENERIC_SECRET_ASSIGNMENT",
+        "JWT_TOKEN",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+        0,
+    ),
+    (
+        "BEARER_HEADER",
+        re.compile(r"""(?i)\bAuthorization\s*[:=]\s*["']?Bearer\s+([A-Za-z0-9_\-./+=]{10,})["']?"""),
+        1,
+    ),
+    (
+        "BEARER_TOKEN",
+        re.compile(r"\bBearer\s+([A-Za-z0-9_\-./+=]{16,})"),
+        1,
+    ),
+    (
+        "URL_CREDENTIAL",
+        re.compile(r"""\b[a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^/\s:@]{1,64}:([^/\s@]{6,128})@[^\s"'<>]+"""),
+        1,
+    ),
+    (
+        "COOKIE_SESSION",
         re.compile(
-            r"""(?i)\b(?:api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|client[_-]?secret|bearer[_-]?token|secret[_-]?key|private[_-]?token|password|passwd)\b\s*[:=]\s*["']?([A-Za-z0-9_\-./+=]{16,})["']?"""
+            r"""(?i)\b(?:set-cookie|cookie)\s*[:=]\s*["']?([^\r\n"']{10,}(?:session|sid|sessid|token|auth|jwt|csrf|connect\.sid)[^\r\n"']*)"""
         ),
         1,
+    ),
+    (
+        "SESSION_COOKIE_KV",
+        re.compile(
+            r"""(?i)\b(?:session[_-]?id|sessid|connect\.sid|auth[_-]?session|csrftoken|session_token|sid)\s*=\s*["']?([A-Za-z0-9_\-./+=%]{10,})["']?"""
+        ),
+        1,
+    ),
+    (
+        "TOKEN_OR_SECRET_ASSIGNMENT",
+        re.compile(
+            r"""(?i)\b(?:api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|client[_-]?secret|bearer[_-]?token|auth[_-]?token|session[_-]?token|secret[_-]?key|private[_-]?token|signing[_-]?key|encryption[_-]?key|master[_-]?key|webhook[_-]?secret|token|secret)\b\s*[:=]\s*["']?([A-Za-z0-9_\-./+=]{10,})["']?"""
+        ),
+        1,
+    ),
+    (
+        "PASSWORD_ASSIGNMENT",
+        re.compile(r"""(?i)\b(?:db[_-]?)?(?:password|passwd|pwd)\b\s*[:=]\s*["']?([^\s"'`,;]{8,128})["']?"""),
+        1,
+    ),
+    (
+        "CHINESE_SECRET",
+        re.compile(r"""(?:密码|口令|密钥|秘钥|令牌|私钥|授权码)\s*[:：=]\s*["'「『]?([^\s"'」』,，;；]{6,128})["'」』]?"""),
+        1,
+    ),
+]
+
+# Byte-level patterns for scanning binary / non-UTF-8 files so embedded secrets never slip through
+BINARY_SECRET_PATTERNS: List[Tuple[str, re.Pattern[bytes]]] = [
+    (
+        "BINARY_PRIVATE_KEY_BLOCK",
+        re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    ),
+    ("BINARY_GITHUB_TOKEN", re.compile(rb"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}")),
+    ("BINARY_GITHUB_PAT", re.compile(rb"github_pat_[A-Za-z0-9_]{20,}")),
+    ("BINARY_ANTHROPIC_KEY", re.compile(rb"sk-ant-[A-Za-z0-9_-]{20,}")),
+    ("BINARY_OPENAI_OR_STRIPE_KEY", re.compile(rb"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}")),
+    ("BINARY_OPENAI_KEY", re.compile(rb"sk-(?:proj-)?[A-Za-z0-9_-]{24,}")),
+    ("BINARY_AWS_ACCESS_KEY", re.compile(rb"AKIA[0-9A-Z]{16}")),
+    ("BINARY_GOOGLE_API_KEY", re.compile(rb"AIza[0-9A-Za-z_-]{35}")),
+    ("BINARY_SLACK_TOKEN", re.compile(rb"xox[baprs]-[0-9A-Za-z-]{10,}")),
+    ("BINARY_META_ACCESS_TOKEN", re.compile(rb"EAA[A-Za-z0-9]{30,}")),
+    ("BINARY_JWT_TOKEN", re.compile(rb"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("BINARY_BEARER_TOKEN", re.compile(rb"(?i)Bearer\s+[A-Za-z0-9_\-./+=]{16,}")),
+    (
+        "BINARY_URL_CREDENTIAL",
+        re.compile(rb"[a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^/\s:@]{1,64}:[^/\s@]{6,128}@[^\s\"'<>]+"),
+    ),
+    (
+        "BINARY_TOKEN_OR_PASSWORD",
+        re.compile(
+            rb"""(?i)(?:api[_-]?key|access[_-]?token|bearer[_-]?token|secret[_-]?key|token|password|passwd)\s*[:=]\s*["']?[A-Za-z0-9_\-./+=]{10,}["']?"""
+        ),
     ),
 ]
 
@@ -74,20 +152,63 @@ PLACEHOLDER_SUBSTRINGS = (
     "redacted",
     "your_",
     "your-",
+    "<your",
     "example",
     "placeholder",
     "changeme",
     "replace_me",
+    "replace-me",
     "dummy",
     "fake_",
     "xxxx",
     "00000000",
+    "见密码管理器",
+    "密码管理器",
+    "已脱敏",
+    "请手动",
+    "待填写",
+    "不保存",
+    "示例",
 )
+
+NON_SECRET_LITERAL_WORDS = {
+    "true",
+    "false",
+    "null",
+    "none",
+    "string",
+    "number",
+    "boolean",
+    "object",
+    "array",
+    "required",
+    "optional",
+    "unknown",
+    "undefined",
+    "environment",
+    "authentication",
+    "authorization",
+    "configuration",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "bearer",
+}
 
 
 def _is_placeholder(value: str) -> bool:
-    low = value.lower()
+    stripped = value.strip()
+    low = stripped.lower()
+    if low in NON_SECRET_LITERAL_WORDS:
+        return True
     if any(tok in low for tok in PLACEHOLDER_SUBSTRINGS):
+        return True
+    if stripped.startswith("[REDACTED:") and stripped.endswith("]"):
+        return True
+    if stripped.startswith("${") or stripped.startswith("$"):
+        return True
+    if stripped.startswith("<") and stripped.endswith(">"):
         return True
     if len(set(low)) <= 2:
         return True
@@ -104,10 +225,42 @@ def _is_likely_text(raw: bytes) -> bool:
         return False
 
 
-def scan_and_redact(raw: bytes, secret_mode: str) -> Tuple[bytes, List[Dict[str, object]]]:
-    """Scan bytes for inline secrets. Returns (processed_bytes, findings)."""
+def scan_binary_secrets(raw: bytes, secret_mode: str) -> List[Dict[str, object]]:
+    findings: List[Dict[str, object]] = []
+    for rule_name, pattern in BINARY_SECRET_PATTERNS:
+        m = pattern.search(raw)
+        if not m:
+            continue
+        matched_str = m.group(0).decode("ascii", errors="ignore")
+        if _is_placeholder(matched_str):
+            continue
+        action = (
+            "excluded_binary_secret"
+            if secret_mode == "redact"
+            else secret_mode
+        )
+        findings.append(
+            {
+                "rule": rule_name,
+                "line": None,
+                "binary": True,
+                "action": action,
+            }
+        )
+    return findings
+
+
+def scan_and_redact(raw: bytes, secret_mode: str) -> Tuple[Optional[bytes], List[Dict[str, object]]]:
+    """Scan bytes for inline secrets (text AND binary).
+
+    Returns (processed_bytes_or_None_if_quarantined, findings).
+    """
     if not _is_likely_text(raw):
-        return raw, []
+        bin_findings = scan_binary_secrets(raw, secret_mode=secret_mode)
+        if bin_findings and secret_mode == "redact":
+            # Quarantine binary files with embedded secrets rather than corrupting or leaking plaintext
+            return None, bin_findings
+        return raw, bin_findings
 
     text = raw.decode("utf-8")
     findings: List[Dict[str, object]] = []
@@ -133,6 +286,7 @@ def scan_and_redact(raw: bytes, secret_mode: str) -> Tuple[bytes, List[Dict[str,
                 {
                     "rule": rule_name,
                     "line": line_no,
+                    "binary": False,
                     "action": "redacted" if secret_mode == "redact" else secret_mode,
                 }
             )
@@ -151,7 +305,24 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def build_restore_note(manifest: Dict[str, object], state_inventory: Dict[str, object]) -> str:
+def _unique_artifact_path(output_dir: Path, stem: str, suffix: str) -> Path:
+    """Return a non-colliding path (appends -01, -02, ... if same-second archive exists)."""
+    cand = output_dir / f"{stem}{suffix}"
+    if not cand.exists():
+        return cand
+    for idx in range(1, 1000):
+        cand = output_dir / f"{stem}-{idx:02d}{suffix}"
+        if not cand.exists():
+            return cand
+    raise FileExistsError(f"Could not find unique filename for {stem}{suffix} in {output_dir}")
+
+
+def build_restore_note(
+    manifest: Dict[str, object],
+    state_inventory: Dict[str, object],
+    has_handover: bool,
+    has_bundled_restore: bool,
+) -> str:
     created = manifest["created_at_utc"]
     ws = manifest["source_workspace"]
     stats = manifest["summary"]
@@ -161,18 +332,27 @@ def build_restore_note(manifest: Dict[str, object], state_inventory: Dict[str, o
         "# Muse Backup Snapshot",
         "",
         f"- **Created (UTC):** `{created}`",
+        f"- **Generator:** `muse-backup-kit` v{SCHEMA_VERSION} ({REPO_URL})",
         f"- **Source Root:** `{ws}` (`{manifest.get('layout', {}).get('type', 'unknown')}`)",
         f"- **Backup Profile:** `{manifest['profile']}` ({', '.join(manifest['selected_categories'])})",
         f"- **Files Backed Up:** {stats['total_files']} ({stats['total_bytes']} bytes)",
         f"- **Secret Mode:** `{sec['secret_mode']}`",
-        f"- **Credential Files Excluded:** {sec['excluded_credential_files']}",
-        f"- **Inline Secrets Flagged/Redacted:** {len(sec['findings'])}",
+        f"- **Credential Files Excluded:** {sec['excluded_credential_files']} (paths hidden)",
+        f"- **Inline/Binary Secrets Flagged/Redacted:** {len(sec['findings'])}",
+        f"- **Self-Contained Restore Script:** {'`tools/restore_muse.py`' if has_bundled_restore else 'Not bundled'}",
+        f"- **Live State Handover Sheet:** {'`HANDOVER.md`' if has_handover else 'Not attached (pass `--handover` to include)'}",
         "",
         "## Category Breakdown",
         "",
     ]
     for cat, count in stats["by_category"].items():
         lines.append(f"- `{cat}`: {count} files")
+
+    oversized = stats.get("skipped_oversized_files") or []
+    if oversized:
+        lines.extend(["", "## WARNING: Oversized Files Skipped", ""])
+        for item in oversized:
+            lines.append(f"- `{item['rel_path']}` ({item['size']} bytes, {item['reason']})")
 
     skipped_zones = stats.get("skipped_opt_in_zones", {})
     if skipped_zones:
@@ -184,10 +364,10 @@ def build_restore_note(manifest: Dict[str, object], state_inventory: Dict[str, o
     lines.append(f"- **Spaces Detected:** {len(state_inventory['spaces'])}")
     for sp in state_inventory["spaces"]:
         db_str = f", DBs: {', '.join(d['rel_path'] for d in sp['databases'])}" if sp["databases"] else ""
-        lines.append(f"  - `{sp['root_dir']}` ({sp['code_files']} code files{db_str})")
+        purpose_str = f" — {sp['purpose']}" if sp.get("purpose") else ""
+        lines.append(f"  - `{sp['root_dir']}` ({sp['code_files']} code files{db_str}){purpose_str}")
 
     lines.append(f"- **Custom Connectors:** {len(state_inventory.get('custom_connectors', []))}")
-
     cron = state_inventory["cron_and_routines"]
     lines.append(
         f"- **Cron / Routines:** {len(cron['workspace_files'])} workspace file(s), "
@@ -199,28 +379,29 @@ def build_restore_note(manifest: Dict[str, object], state_inventory: Dict[str, o
     )
     lines.append(f"- **Local Avatar Assets:** {len(state_inventory['avatar_assets'])}")
 
+    restore_cmd = "tools/restore_muse.py" if has_bundled_restore else "scripts/restore_muse.py"
     lines.extend(
         [
             "",
-            "## Quick Verify & Restore",
+            "## Quick Verify, Drill & Restore",
             "",
             "```bash",
-            "# 1. Verify SHA-256 integrity & run empty-directory restore drill (mandatory check)",
-            "python3 scripts/restore_muse.py --backup <this-backup-path> --verify-only",
-            "python3 scripts/restore_muse.py --backup <this-backup-path> --drill",
+            "# 1. Verify SHA-256 integrity & run mandatory empty-directory restore drill",
+            f"python3 {restore_cmd} --backup <this-backup-path> --verify-only",
+            f"python3 {restore_cmd} --backup <this-backup-path> --drill",
             "",
             "# 2. Preview restore (dry-run by default; writes zero files)",
-            "python3 scripts/restore_muse.py --backup <this-backup-path> --target <workspace>",
+            f"python3 {restore_cmd} --backup <this-backup-path> --target <workspace>",
             "",
             "# 3. Execute restore (requires --execute; auto-creates .muse-pre-restore-* safety copy)",
-            "python3 scripts/restore_muse.py --backup <this-backup-path> --target <workspace> --execute",
-            "",
-            "# Optional: restore only persona and curated memory",
-            "python3 scripts/restore_muse.py --backup <this-backup-path> --target <workspace> --categories core_identity,memory --execute",
+            f"python3 {restore_cmd} --backup <this-backup-path> --target <workspace> --execute",
             "```",
             "",
-            "After restoring files, review `STATE_INVENTORY.json` to reconnect OAuth connectors, "
-            "restore excluded credentials, verify Muse avatar/voice settings, and re-enable cron/Space servers.",
+            "## Threat Model & Metadata Notes",
+            "",
+            "- **Unsigned SHA-256 integrity:** `MANIFEST.json` protects against accidental corruption, truncation, and payload-only tampering. It does NOT defend against an attacker who can simultaneously modify both files and `MANIFEST.json`—sign/encrypt the archive externally (e.g. GPG/age) if storing in untrusted locations.",
+            "- **Filesystem metadata:** Empty directories, POSIX executable bits (`chmod +x`), and original file `mtime` are not restored automatically.",
+            "- **Treat as private:** Even with secret redaction, `MEMORY.md` and notes may contain personal details or server hostnames.",
             "",
         ]
     )
@@ -239,9 +420,7 @@ def load_config(config_path: Optional[str]) -> Dict[str, object]:
 def write_dir_snapshot(
     dest_dir: Path,
     payloads: List[Tuple[str, bytes]],
-    manifest_bytes: bytes,
-    state_bytes: bytes,
-    note_bytes: bytes,
+    extras: List[Tuple[str, bytes]],
     overwrite_dir: bool = False,
 ) -> Path:
     if dest_dir.exists():
@@ -269,9 +448,10 @@ def write_dir_snapshot(
     files_root = dest_dir / "files"
     files_root.mkdir(parents=True, exist_ok=True)
 
-    (dest_dir / "MANIFEST.json").write_bytes(manifest_bytes)
-    (dest_dir / "STATE_INVENTORY.json").write_bytes(state_bytes)
-    (dest_dir / "RESTORE_NOTE.md").write_bytes(note_bytes)
+    for rel_extra, data in extras:
+        out_extra = dest_dir / Path(rel_extra)
+        out_extra.parent.mkdir(parents=True, exist_ok=True)
+        out_extra.write_bytes(data)
 
     for rel_posix, data in payloads:
         out_path = files_root / Path(rel_posix)
@@ -284,15 +464,12 @@ def write_dir_snapshot(
 def write_zip_snapshot(
     zip_path: Path,
     payloads: List[Tuple[str, bytes]],
-    manifest_bytes: bytes,
-    state_bytes: bytes,
-    note_bytes: bytes,
+    extras: List[Tuple[str, bytes]],
 ) -> Path:
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.writestr("MANIFEST.json", manifest_bytes)
-        zf.writestr("STATE_INVENTORY.json", state_bytes)
-        zf.writestr("RESTORE_NOTE.md", note_bytes)
+        for rel_extra, data in extras:
+            zf.writestr(rel_extra, data)
         for rel_posix, data in payloads:
             zf.writestr(f"files/{rel_posix}", data)
     return zip_path
@@ -301,9 +478,7 @@ def write_zip_snapshot(
 def write_targz_snapshot(
     tar_path: Path,
     payloads: List[Tuple[str, bytes]],
-    manifest_bytes: bytes,
-    state_bytes: bytes,
-    note_bytes: bytes,
+    extras: List[Tuple[str, bytes]],
 ) -> Path:
     tar_path.parent.mkdir(parents=True, exist_ok=True)
     now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
@@ -316,9 +491,8 @@ def write_targz_snapshot(
         tf.addfile(info, io.BytesIO(data))
 
     with tarfile.open(tar_path, "w:gz") as tf:
-        _add_bytes(tf, "MANIFEST.json", manifest_bytes)
-        _add_bytes(tf, "STATE_INVENTORY.json", state_bytes)
-        _add_bytes(tf, "RESTORE_NOTE.md", note_bytes)
+        for rel_extra, data in extras:
+            _add_bytes(tf, rel_extra, data)
         for rel_posix, data in payloads:
             _add_bytes(tf, f"files/{rel_posix}", data)
     return tar_path
@@ -338,6 +512,8 @@ def run_backup(
     execute: bool = False,
     probe_runtime: bool = False,
     overwrite_dir: bool = False,
+    allow_empty: bool = False,
+    handover_path: Optional[Path] = None,
     layout: Optional[Dict[str, object]] = None,
 ) -> Tuple[int, Dict[str, object]]:
     cats = list(selected_categories) if selected_categories is not None else resolve_categories(profile=profile)
@@ -358,6 +534,7 @@ def run_backup(
     payloads: List[Tuple[str, bytes]] = []
     manifest_files: List[Dict[str, object]] = []
     all_secret_findings: List[Dict[str, object]] = []
+    quarantined_binaries: List[Dict[str, object]] = []
     category_counts: Dict[str, int] = {}
 
     for item in included:
@@ -367,6 +544,16 @@ def run_backup(
 
         for f in findings:
             all_secret_findings.append({"rel_path": item.rel_path, **f})
+
+        if processed is None:
+            quarantined_binaries.append(
+                {
+                    "rel_path": item.rel_path,
+                    "reason": "binary_secret_quarantined",
+                    "size": item.size,
+                }
+            )
+            continue
 
         digest = sha256_bytes(processed)
         payloads.append((item.rel_path, processed))
@@ -382,6 +569,20 @@ def run_backup(
         )
         category_counts[item.category] = category_counts.get(item.category, 0) + 1
 
+    # Optional HANDOVER.md (also secret-scanned!)
+    handover_bytes: Optional[bytes] = None
+    if handover_path is not None:
+        hp = handover_path.expanduser().resolve()
+        if not hp.is_file():
+            raise FileNotFoundError(f"Handover file not found: {hp}")
+        h_raw = hp.read_bytes()
+        h_proc, h_findings = scan_and_redact(h_raw, secret_mode=secret_mode)
+        for f in h_findings:
+            all_secret_findings.append({"rel_path": "HANDOVER.md", **f})
+        if h_proc is None:
+            raise ValueError("Handover file must be UTF-8 markdown text without binary secrets.")
+        handover_bytes = h_proc
+
     if secret_mode == "strict" and all_secret_findings:
         return 2, {
             "status": "aborted_secrets_detected",
@@ -390,9 +591,27 @@ def run_backup(
             "secret_findings": all_secret_findings,
         }
 
+    # Refuse accidental empty (0-file) backups unless explicitly allowed
+    if len(manifest_files) == 0 and not allow_empty:
+        return 3, {
+            "status": "aborted_empty_backup",
+            "workspace": str(workspace),
+            "layout": resolved_layout,
+            "profile": profile,
+            "message": (
+                "0 backup files matched under the active profile. "
+                "Verify --workspace points to your Muse root (or pass --allow-empty if intentional)."
+            ),
+        }
+
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     stamp = now_utc.strftime("%Y%m%d-%H%M%S")
     cred_excluded = [e for e in excluded if e.reason == "credential_file"]
+    oversized_excluded = [
+        {"rel_path": e.rel_path, "reason": e.reason, "size": e.size, "category": e.category}
+        for e in excluded
+        if e.reason.startswith("exceeds_max_size_")
+    ]
 
     skipped_opt_in: Dict[str, Dict[str, object]] = {}
     for e in excluded:
@@ -405,10 +624,38 @@ def run_backup(
             if len(bucket["sample_files"]) < 5:
                 bucket["sample_files"].append(e.rel_path)
 
+    warnings: List[str] = []
+    core_id_count = category_counts.get("core_identity", 0)
+    core_mem_count = category_counts.get("memory", 0)
+    if core_id_count == 0 and core_mem_count == 0:
+        warnings.append(
+            "0 core_identity and 0 memory files found — double-check --workspace points to your real Muse root."
+        )
+    if resolved_layout.get("type") == "flat" and not resolved_layout.get("layer1_anchors"):
+        warnings.append("No Muse anchor files (SOUL.md/MEMORY.md/custom-skills/) detected at root.")
+    if oversized_excluded:
+        sample = ", ".join(x["rel_path"] for x in oversized_excluded[:5])
+        warnings.append(
+            f"{len(oversized_excluded)} file(s) skipped for exceeding --max-file-mb ({max_file_mb:g} MB): {sample}"
+        )
+    if quarantined_binaries:
+        sample_b = ", ".join(x["rel_path"] for x in quarantined_binaries[:5])
+        warnings.append(
+            f"{len(quarantined_binaries)} binary file(s) excluded in redact mode due to embedded secrets: {sample_b}"
+        )
+
     state_bytes = (json.dumps(state_inventory, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+    # Bundle restore_muse.py for offline self-contained restore
+    restore_script_path = SCRIPT_DIR / "restore_muse.py"
+    bundled_restore_bytes: Optional[bytes] = (
+        restore_script_path.read_bytes() if restore_script_path.is_file() else None
+    )
 
     manifest: Dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
+        "generator": f"muse-backup-kit@{SCHEMA_VERSION}",
+        "source_repo": REPO_URL,
         "created_at_utc": now_utc.isoformat(),
         "snapshot_id": f"muse-backup-{stamp}",
         "source_workspace": str(workspace),
@@ -416,17 +663,24 @@ def run_backup(
         "profile": profile,
         "selected_categories": cats,
         "state_inventory_sha256": sha256_bytes(state_bytes),
+        "bundled_restore_script_sha256": (
+            sha256_bytes(bundled_restore_bytes) if bundled_restore_bytes is not None else None
+        ),
+        "handover_sha256": sha256_bytes(handover_bytes) if handover_bytes is not None else None,
+        "warnings": warnings,
         "summary": {
             "total_files": len(manifest_files),
             "total_bytes": sum(int(f["size"]) for f in manifest_files),
             "by_category": category_counts,
-            "excluded_files": len(excluded),
+            "excluded_files": len(excluded) + len(quarantined_binaries),
+            "skipped_oversized_files": oversized_excluded,
             "skipped_opt_in_zones": skipped_opt_in,
         },
         "security": {
             "secret_mode": secret_mode,
             "excluded_credential_files": len(cred_excluded),
             "credential_paths_redacted": True,
+            "quarantined_binary_files": len(quarantined_binaries),
             "findings": all_secret_findings,
         },
         "files": manifest_files,
@@ -434,42 +688,46 @@ def run_backup(
             {"rel_path": e.rel_path, "reason": e.reason, "size": e.size}
             for e in excluded
             if e.reason != "credential_file"
-        ],
+        ]
+        + quarantined_binaries,
     }
 
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    note_bytes = build_restore_note(manifest, state_inventory).encode("utf-8")
+    note_bytes = build_restore_note(
+        manifest,
+        state_inventory,
+        has_handover=handover_bytes is not None,
+        has_bundled_restore=bundled_restore_bytes is not None,
+    ).encode("utf-8")
+
+    extras: List[Tuple[str, bytes]] = [
+        ("MANIFEST.json", manifest_bytes),
+        ("STATE_INVENTORY.json", state_bytes),
+        ("RESTORE_NOTE.md", note_bytes),
+    ]
+    if bundled_restore_bytes is not None:
+        extras.append(("tools/restore_muse.py", bundled_restore_bytes))
+    if handover_bytes is not None:
+        extras.append(("HANDOVER.md", handover_bytes))
 
     artifacts: List[Dict[str, str]] = []
     if execute:
         output_dir.mkdir(parents=True, exist_ok=True)
         for fmt in formats:
             if fmt == "zip":
-                p = write_zip_snapshot(
-                    output_dir / f"muse-backup-{stamp}.zip",
-                    payloads,
-                    manifest_bytes,
-                    state_bytes,
-                    note_bytes,
-                )
+                target_zip = _unique_artifact_path(output_dir, f"muse-backup-{stamp}", ".zip")
+                p = write_zip_snapshot(target_zip, payloads, extras)
                 artifacts.append({"format": "zip", "path": str(p)})
             elif fmt == "tar.gz":
-                p = write_targz_snapshot(
-                    output_dir / f"muse-backup-{stamp}.tar.gz",
-                    payloads,
-                    manifest_bytes,
-                    state_bytes,
-                    note_bytes,
-                )
+                target_tar = _unique_artifact_path(output_dir, f"muse-backup-{stamp}", ".tar.gz")
+                p = write_targz_snapshot(target_tar, payloads, extras)
                 artifacts.append({"format": "tar.gz", "path": str(p)})
             elif fmt == "dir":
                 folder = dir_name or f"muse-backup-{stamp}"
                 p = write_dir_snapshot(
                     output_dir / folder,
                     payloads,
-                    manifest_bytes,
-                    state_bytes,
-                    note_bytes,
+                    extras,
                     overwrite_dir=overwrite_dir,
                 )
                 artifacts.append({"format": "dir", "path": str(p)})
@@ -484,6 +742,9 @@ def run_backup(
         "layout": resolved_layout,
         "profile": profile,
         "selected_categories": cats,
+        "warnings": warnings,
+        "self_contained_restore_bundled": bundled_restore_bytes is not None,
+        "handover_included": handover_bytes is not None,
         "artifacts": artifacts,
         "summary": manifest["summary"],
         "security": manifest["security"],
@@ -507,7 +768,7 @@ def run_backup(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Create a secret-safe backup snapshot of a Meta Muse workspace. "
+            "Create a core-first, secret-safe, self-contained backup snapshot of a Meta Muse workspace. "
             "Runs in DRY-RUN preview mode by default; pass --execute to write files."
         )
     )
@@ -526,7 +787,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--include",
-        help="Comma-separated opt-in zones to add (derived_memory,spaces_code,spaces_data,workspace_files).",
+        help=(
+            "Comma-separated opt-in zones to add "
+            "(derived_memory,spaces_code,spaces_data,user_data,media,avatars,research,workspace_files)."
+        ),
     )
     parser.add_argument("--categories", help="Explicit comma-separated category override.")
     parser.add_argument(
@@ -544,9 +808,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--secret-mode",
         choices=("redact", "warn", "strict"),
         default=None,
-        help="How to handle inline secrets detected in text files (default: redact).",
+        help="How to handle inline/binary secrets detected in files (default: redact).",
     )
     parser.add_argument("--max-file-mb", type=float, default=None, help="Skip files larger than N MB.")
+    parser.add_argument(
+        "--handover",
+        help="Path to an agent-generated HANDOVER.md to secret-scan and bundle at archive root.",
+    )
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Allow creating a 0-file backup (refused by default to prevent false-success backups).",
+    )
     parser.add_argument("--config", help="Path to optional backup-config JSON file.")
     parser.add_argument(
         "--execute",
@@ -623,6 +896,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     execute = bool(args.execute) and not bool(args.dry_run)
     probe_runtime = bool(args.probe_runtime) and not bool(args.skip_runtime_probes)
+    handover_path = Path(args.handover) if args.handover else None
 
     try:
         code, result = run_backup(
@@ -639,9 +913,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             execute=execute,
             probe_runtime=probe_runtime,
             overwrite_dir=args.overwrite_dir,
+            allow_empty=args.allow_empty,
+            handover_path=handover_path,
             layout=layout,
         )
-    except (FileExistsError, PermissionError, ValueError) as exc:
+    except (FileNotFoundError, FileExistsError, PermissionError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -649,10 +925,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     else:
         if code == 2:
-            print("BACKUP ABORTED (strict mode): inline secrets detected in source files:")
+            print("BACKUP ABORTED (strict mode): inline/binary secrets detected in source files:")
             for f in result["secret_findings"]:
-                print(f"  - {f['rel_path']}:{f['line']} [{f['rule']}]")
-            print("Re-run with --secret-mode redact to mask secrets safely in the backup copy.")
+                loc = f":{f['line']}" if f.get("line") else " (binary)"
+                print(f"  - {f['rel_path']}{loc} [{f['rule']}]")
+            print("Re-run with --secret-mode redact to mask text secrets / quarantine binary secrets safely.")
+        elif code == 3:
+            print(f"BACKUP ABORTED (empty): {result['message']}")
         else:
             mode_label = "BACKUP COMPLETE" if execute else "DRY RUN (NO FILES WRITTEN)"
             print(f"[{mode_label}] {result['snapshot_id']}")
@@ -665,8 +944,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Files Included   : {summary['total_files']} ({summary['total_bytes']} bytes)")
             print(f"Files Excluded   : {summary['excluded_files']}")
             if summary["by_category"]:
-                cats = ", ".join(f"{k}={v}" for k, v in summary["by_category"].items())
-                print(f"Categories       : {cats}")
+                cats_str = ", ".join(f"{k}={v}" for k, v in summary["by_category"].items())
+                print(f"Categories       : {cats_str}")
+            for warn in result.get("warnings") or []:
+                print(f"WARNING          : {warn}")
+            oversized = summary.get("skipped_oversized_files") or []
+            if oversized:
+                print("Oversized Files Skipped:")
+                for item in oversized[:10]:
+                    print(f"  ! {item['rel_path']} ({item['size']} bytes, {item['reason']})")
             skipped = summary.get("skipped_opt_in_zones", {})
             if skipped:
                 print("Skipped Opt-In Zones (pass --include <zone> to add):")
@@ -676,17 +962,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(
                 f"Security         : mode={sec['secret_mode']}, "
                 f"credential_files_excluded={sec['excluded_credential_files']}, "
-                f"inline_findings={len(sec['findings'])}"
+                f"quarantined_binaries={sec['quarantined_binary_files']}, "
+                f"findings={len(sec['findings'])}"
             )
             for finding in sec["findings"]:
+                loc = f":{finding['line']}" if finding.get("line") else " (binary)"
                 print(
-                    f"  * {finding['rel_path']}:{finding['line']} "
+                    f"  * {finding['rel_path']}{loc} "
                     f"[{finding['rule']}] -> {finding['action']}"
                 )
             st = result["state_inventory_summary"]
             print(
                 f"Runtime State    : spaces={st['spaces_count']} "
                 f"(dbs={len(st['space_databases'])}), "
+                f"connectors={st['custom_connectors']}, "
                 f"cron_files={st['workspace_cron_files']} (crontab={st['system_crontab_status']}), "
                 f"servers={st['listening_servers']}, avatars={st['avatar_assets']}"
             )

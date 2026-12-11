@@ -93,7 +93,9 @@ def build_dual_layer_muse_home(root: Path) -> None:
         "workspace/memory/derived/embeddings.faiss": "fake-faiss-bytes",
         "workspace/memory/memory.db": "sqlite-memory-index",
         "workspace/config/settings.json": '{"theme": "dark", "language": "zh-CN"}\n',
-        "workspace/ts-spaces/habit-tracker/package.json": '{"name": "habit-tracker"}\n',
+        "workspace/ts-spaces/habit-tracker/package.json": (
+            '{"name": "habit-tracker", "description": "Daily habit tracking mini-app"}\n'
+        ),
         "workspace/ts-spaces/habit-tracker/index.tsx": "export default function App() { return null; }\n",
         "workspace/ts-spaces/habit-tracker/app.db": "SQLite format 3 fake db content",
         "workspace/ts-spaces/habit-tracker/node_modules/react/index.js": "module.exports = {};\n",
@@ -195,6 +197,7 @@ class MuseBackupKitV13Tests(unittest.TestCase):
             self.assertEqual(rt["cron_and_routines"]["system_crontab"]["status"], "skipped")
             self.assertEqual(rt["running_servers"]["status"], "skipped")
             self.assertEqual(rt["spaces"][0]["root_dir"], "workspace/ts-spaces/habit-tracker")
+            self.assertEqual(rt["spaces"][0]["purpose"], "Daily habit tracking mini-app")
             self.assertEqual(
                 rt["spaces"][0]["databases"][0]["rel_path"],
                 "workspace/ts-spaces/habit-tracker/app.db",
@@ -418,6 +421,183 @@ class MuseBackupKitV13Tests(unittest.TestCase):
             self.assertIn("goals/g1.md", inv["categories"]["goals"]["files"])
             self.assertIn("your_files/doc.md", inv["categories"]["user_files"]["files"])
             self.assertIn("derived_memory", inv["skipped_opt_in_zones"])
+
+    def test_v15_extended_secrets_binary_empty_guard_handover_self_contained_and_split_zones(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "muse-v15"
+            out = base / "out"
+            ws.mkdir()
+
+            # Build synthetic secrets dynamically
+            fake_jwt = "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+            fake_bearer = "b3ar3r_T0k3n_Value_987654321"
+            fake_url_pw = "PgS3cr3tPass99"
+            fake_cookie = "sess_9a8b7c6d5e4f3a2b1c0d"
+            fake_bare_tok = "tok_barevalue12345"
+            fake_short_pw = "Abc1234567"
+            fake_zh_pw = "MyZhPass2026"
+            fake_zh_key = "zhkey_9876543210"
+
+            (ws / "SOUL.md").write_text("# Soul\nDirect and honest.\n", encoding="utf-8")
+            (ws / "MEMORY.md").write_text(
+                "# Memory\n"
+                f"Authorization: Bearer {fake_bearer}\n"
+                f"jwt = {fake_jwt}\n"
+                f"db = postgres://admin:{fake_url_pw}@db.internal:5432/app\n"
+                f"Cookie: sid={fake_cookie}\n"
+                f"token: {fake_bare_tok}\n"
+                f"password = {fake_short_pw}\n"
+                f"密码：{fake_zh_pw}\n"
+                f"密钥：{fake_zh_key}\n"
+                "密码：见密码管理器\n",
+                encoding="utf-8",
+            )
+            # Binary file containing an embedded token
+            (ws / "your_files").mkdir()
+            (ws / "your_files" / "payload.bin").write_bytes(
+                b"\x89PNG\r\n\x1a\n\x00\x00" + FAKE_GH_TOKEN.encode("ascii") + b"\x00\xff\xfe"
+            )
+            # Oversized core file (test with --max-file-mb 0.001 = ~1 KB)
+            (ws / "your_files" / "big_note.md").write_text("A" * 3000, encoding="utf-8")
+
+            # New split opt-in zones
+            for rel, txt in (
+                ("user/profile.txt", "user data\n"),
+                ("imagine_media/pic.png", "png"),
+                ("avatars/muse.png", "avatar"),
+                ("research/paper.md", "# Notes\n"),
+            ):
+                p = ws / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(txt, encoding="utf-8")
+
+            # Handover sheet (with an accidental secret to confirm handover is also scanned)
+            handover = base / "handover.md"
+            handover.write_text(
+                "# Handover\n"
+                "- Conflict rule: MEMORY.md is authoritative over outdated GOAL.md.\n"
+                f"- Accidental secret: token: {fake_bare_tok}\n",
+                encoding="utf-8",
+            )
+
+            # 1. Strict mode MUST abort on binary-only or Bearer-only secret
+            bin_only_ws = base / "bin-only"
+            (bin_only_ws / "your_files").mkdir(parents=True)
+            (bin_only_ws / "SOUL.md").write_text("# Soul\n", encoding="utf-8")
+            (bin_only_ws / "your_files" / "cache_blob.bin").write_bytes(
+                b"\x00\x01Bearer " + fake_bearer.encode("ascii") + b"\x00"
+            )
+            strict_bin = run_cli(
+                BACKUP,
+                "--workspace",
+                str(bin_only_ws),
+                "--output",
+                str(out),
+                "--secret-mode",
+                "strict",
+                "--execute",
+                "--json",
+            )
+            self.assertEqual(strict_bin.returncode, 2)
+
+            # 2. Empty directory MUST refuse to create fake-success empty backup (exit code 3)
+            empty_ws = base / "empty-ws"
+            empty_ws.mkdir()
+            empty_res = run_cli(
+                BACKUP, "--workspace", str(empty_ws), "--output", str(out), "--execute", "--json"
+            )
+            self.assertEqual(empty_res.returncode, 3)
+            self.assertEqual(json.loads(empty_res.stdout)["status"], "aborted_empty_backup")
+
+            # 3. Verify split opt-in zones are independently selectable
+            split_res = run_cli(
+                DISCOVER, "--workspace", str(ws), "--include", "avatars,research", "--json"
+            )
+            self.assertEqual(split_res.returncode, 0, split_res.stderr)
+            split_inv = json.loads(split_res.stdout)
+            self.assertIn("avatars", split_inv["categories"])
+            self.assertIn("research", split_inv["categories"])
+            self.assertIn("user_data", split_inv["skipped_opt_in_zones"])
+            self.assertIn("media", split_inv["skipped_opt_in_zones"])
+
+            # 4. Execute backup with redact mode, --max-file-mb 0.001, and --handover
+            b_res = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ws),
+                "--output",
+                str(out),
+                "--format",
+                "zip,dir",
+                "--dir-name",
+                "v15-snap",
+                "--max-file-mb",
+                "0.001",
+                "--handover",
+                str(handover),
+                "--secret-mode",
+                "redact",
+                "--execute",
+                "--json",
+            )
+            self.assertEqual(b_res.returncode, 0, b_res.stderr)
+            b_data = json.loads(b_res.stdout)
+            self.assertTrue(b_data["self_contained_restore_bundled"])
+            self.assertTrue(b_data["handover_included"])
+            self.assertEqual(b_data["security"]["quarantined_binary_files"], 1)
+            self.assertEqual(len(b_data["summary"]["skipped_oversized_files"]), 1)
+            self.assertEqual(
+                b_data["summary"]["skipped_oversized_files"][0]["rel_path"],
+                "your_files/big_note.md",
+            )
+            self.assertTrue(any("big_note.md" in w for w in b_data["warnings"]))
+
+            # All 8 text secret types MUST be redacted in MEMORY.md; Chinese placeholder preserved
+            snap_dir = out / "v15-snap"
+            backed_mem = (snap_dir / "files" / "MEMORY.md").read_text(encoding="utf-8")
+            for raw_secret in (
+                fake_jwt,
+                fake_bearer,
+                fake_url_pw,
+                fake_cookie,
+                fake_bare_tok,
+                fake_short_pw,
+                fake_zh_pw,
+                fake_zh_key,
+            ):
+                self.assertNotIn(raw_secret, backed_mem, f"Secret leaked in MEMORY.md: {raw_secret}")
+            self.assertIn("密码：见密码管理器", backed_mem)
+            # Binary secret file MUST be quarantined (not present in backup payload)
+            self.assertFalse((snap_dir / "files" / "your_files" / "payload.bin").exists())
+
+            # Handover file present & redacted; bundled tools/restore_muse.py present & runnable!
+            backed_ho = (snap_dir / "HANDOVER.md").read_text(encoding="utf-8")
+            self.assertIn("MEMORY.md is authoritative", backed_ho)
+            self.assertNotIn(fake_bare_tok, backed_ho)
+            bundled_restore = snap_dir / "tools" / "restore_muse.py"
+            self.assertTrue(bundled_restore.is_file())
+
+            # Run the BUNDLED restore script directly to prove true self-contained restore + drill!
+            bundled_drill = run_cli(bundled_restore, "--backup", str(snap_dir), "--drill", "--json")
+            self.assertEqual(bundled_drill.returncode, 0, bundled_drill.stderr)
+            self.assertEqual(json.loads(bundled_drill.stdout)["status"], "drill_passed")
+
+            # Tampering HANDOVER.md or tools/restore_muse.py MUST fail verification
+            (snap_dir / "HANDOVER.md").write_text(backed_ho + "x", encoding="utf-8")
+            self.assertEqual(run_cli(RESTORE, "--backup", str(snap_dir), "--verify-only").returncode, 2)
+            (snap_dir / "HANDOVER.md").write_text(backed_ho, encoding="utf-8")
+
+            # 5. Same-second zip protection: running twice produces two distinct zip files!
+            zip_out = base / "zip-collision"
+            r1 = run_cli(BACKUP, "--workspace", str(ws), "--output", str(zip_out), "--format", "zip", "--execute", "--json")
+            r2 = run_cli(BACKUP, "--workspace", str(ws), "--output", str(zip_out), "--format", "zip", "--execute", "--json")
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            p1 = Path(json.loads(r1.stdout)["artifacts"][0]["path"])
+            p2 = Path(json.loads(r2.stdout)["artifacts"][0]["path"])
+            self.assertNotEqual(p1, p2)
+            self.assertTrue(p1.is_file() and p2.is_file())
 
 
 if __name__ == "__main__":

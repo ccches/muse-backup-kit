@@ -77,6 +77,31 @@ def _layer_roots(root: Path) -> List[Tuple[str, Path]]:
     return roots
 
 
+def _extract_space_purpose(space_dir: Path) -> Optional[str]:
+    """Best-effort extract a one-line Space description from package.json or README.md."""
+    pkg = space_dir / "package.json"
+    if pkg.is_file() and not pkg.is_symlink():
+        try:
+            data = json.loads(pkg.read_text(encoding="utf-8", errors="replace"))
+            desc = str(data.get("description") or "").strip()
+            if desc:
+                return _redact_preview(desc[:160])
+        except Exception:
+            pass
+
+    for readme_name in ("README.md", "readme.md", "SPACE.md"):
+        rp = space_dir / readme_name
+        if rp.is_file() and not rp.is_symlink():
+            try:
+                for line in rp.read_text(encoding="utf-8", errors="replace").splitlines():
+                    s = line.strip().lstrip("#").strip()
+                    if s:
+                        return _redact_preview(s[:160])
+            except OSError:
+                pass
+    return None
+
+
 def inventory_spaces(workspace: Path) -> List[Dict[str, object]]:
     spaces_found: List[Dict[str, object]] = []
     seen_roots = set()
@@ -143,6 +168,7 @@ def inventory_spaces(workspace: Path) -> List[Dict[str, object]]:
                     {
                         "name": entry.name,
                         "root_dir": rel_space_root,
+                        "purpose": _extract_space_purpose(entry),
                         "code_files": code_files,
                         "code_bytes": code_bytes,
                         "has_package_json": has_package_json,
@@ -333,7 +359,9 @@ def inventory_avatars(workspace: Path) -> List[Dict[str, object]]:
     found: List[Dict[str, object]] = []
     search_dirs: List[Path] = []
     for _, base in _layer_roots(workspace):
-        search_dirs.extend([base, base / "assets", base / "images", base / "media", base / "profile"])
+        search_dirs.extend(
+            [base, base / "avatars", base / "assets", base / "images", base / "media", base / "profile"]
+        )
 
     seen = set()
     for d in search_dirs:

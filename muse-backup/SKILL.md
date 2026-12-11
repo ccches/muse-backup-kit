@@ -12,7 +12,7 @@ description: >-
 license: MIT
 metadata:
   author: ccches
-  version: "1.4.0"
+  version: "1.5.0"
   compatibility: "Meta Muse Secure VM (dual-layer /home/hatch + workspace/ & flat layouts), Python 3.8+ stdlib only"
 ---
 
@@ -53,7 +53,11 @@ Meta Muse Secure VMs typically use a **two-layer layout** (`/home/hatch/` at Lay
 | `derived_memory` | Opt-in (`--include`) | Derived memory banks, caches, indexes & embeddings (`memory/bank/`, `memory/derived/`, `workspace/memory/bank/`, `memory/index/`, `*.faiss`, `memory.db`) |
 | `spaces_code` | Opt-in (`--include`) | Muse Spaces source code (`ts-spaces/`, `workspace/ts-spaces/`, `spaces/`) excluding databases & build caches |
 | `spaces_data` | Opt-in (`--include`) | Space databases & runtime data (`app.db`, `*.sqlite*`, `ts-spaces/*/data/`) |
-| `workspace_files` | Opt-in (`--include`) | Other miscellaneous workspace uploads, scripts, and media outside `your_files/` |
+| `user_data` | Opt-in (`--include`) | `user/`, `workspace/user/` |
+| `media` | Opt-in (`--include`) | `imagine_media/`, `media/`, `uploads/` (both layers) |
+| `avatars` | Opt-in (`--include`) | `avatars/`, `workspace/avatars/` |
+| `research` | Opt-in (`--include`) | `research/`, `workspace/research/` |
+| `workspace_files` | Opt-in (`--include`) | Other miscellaneous workspace scripts/files outside the zones above |
 
 **Always excluded (security & home hygiene):** `.env`, `api-key*`, `api_key*`, `*.pem`, `*.key`, `id_rsa*`, `*credential*`, `secret*`, `token*` (only aggregate count is logged — **credential paths are never written to `MANIFEST.json`**), shell histories (`.bash_history`, `.zsh_history`), OS/toolchain dot-dirs (`.ssh/`, `.npm/`, `.local/`, `.nvm/`, `.cargo/`, `.cache/`), `node_modules/`, `__pycache__/`, `.venv/`, `.git/`, `.next/`, `dist/`, lockfiles, and previous backup archives.
 
@@ -85,16 +89,29 @@ Present the dry-run summary concisely and ask for approval before running `--exe
    - State clearly: *"将默认生成本地带时间戳的 `.zip` 压缩包（零外部依赖）；如需同时推到 GitHub 私有库或 Google Drive/Notion，直接告诉我即可。"*
    - Only follow extra destination steps in [references/destinations.md](./references/destinations.md) if the user explicitly asks for them.
 
+### Step 2.5: Generate Live Runtime Handover (`HANDOVER.md`, Strongly Recommended)
+
+To raise semantic recovery on a fresh Muse from ~75% to 85–90%, compile a concise temporary `/tmp/muse-handover.md` using your live Muse tools/context (with **zero raw secret values**) and pass `--handover /tmp/muse-handover.md` when executing backup:
+- **User & Assistant UI Metadata**: preferred name, timezone, assistant character/vibe/emoji, avatar & voice notes.
+- **Conflict Precedence & Priorities**: state explicitly *"When older `GOAL.md` or notes conflict with `MEMORY.md`, treat `MEMORY.md` as authoritative"* and list active project priorities.
+- **Active Cron / `/loop` Table**: live schedule, full instruction summary, enabled status, delivery target.
+- **Spaces Purpose Map**: each Space slug → 1-line purpose and whether `app.db` stores live authoritative data.
+- **Active To-Do Snapshot**: current open tasks pulled from live task trackers / Space DB.
+- **OAuth & Credential Rebuild Checklist (Names Only)**: connected OAuth integrations and required login/env var names to re-enter after migration (never secret values).
+
+`backup_muse.py` automatically secret-scans `HANDOVER.md`, embeds it at the snapshot root, and records its SHA-256 in `MANIFEST.json`.
+
 ### Step 3: Execute Approved Backup
 
-Only after user confirmation, pass `--execute` (default `--format zip`, `--secret-mode redact`):
+Only after user confirmation, pass `--execute` (default `--format zip`, `--secret-mode redact`, self-contained `tools/restore_muse.py` is bundled automatically):
 
 ```bash
-# Example A: Default core -> local zip
+# Example A: Default core + live handover -> local zip
 python3 scripts/backup_muse.py \
   --workspace "<detected-root>" \
   --output "<output-dir>" \
   --profile core \
+  --handover /tmp/muse-handover.md \
   --format zip \
   --secret-mode redact \
   --execute
@@ -105,6 +122,7 @@ python3 scripts/backup_muse.py \
   --output "<output-dir>" \
   --profile core \
   --include spaces_code \
+  --handover /tmp/muse-handover.md \
   --format zip \
   --secret-mode redact \
   --execute
@@ -158,7 +176,8 @@ Read [references/restore-guide.md](./references/restore-guide.md) and [reference
 ## Safety Guardrails
 
 - **Approval gate on both backup and restore**: Both `backup_muse.py` and `restore_muse.py` default to dry-run. Never pass `--execute` before user review.
+- **Empty backup & oversized file warnings**: `backup_muse.py` refuses 0-file backups by default (exit code 3), warns on 0 core files, and explicitly names every oversized skipped file in JSON & CLI summaries.
 - **Mandatory restore drill**: Always run `--drill` after creating a backup so corruption or packaging bugs are caught immediately.
-- **No silent directory deletion**: `--format dir` refuses to overwrite existing non-empty directories unless `--overwrite-dir` is explicitly passed AND the target already contains a `MANIFEST.json` (while preserving `.git/`).
-- **Minimal-footprint probing**: OS-level probes (`crontab -l`, `ss`/`lsof`) are off by default; only pass `--probe-runtime` when explicitly needed for handover.
-- **Never modify source files**, **never push to a public GitHub repo**, and **never echo raw secret values or leak excluded credential paths**.
+- **No silent overwrites**: Same-second `.zip`/`.tar.gz` archives get automatic `-01`/`-02` suffixes; `--format dir` refuses existing non-empty directories unless `--overwrite-dir` + existing `MANIFEST.json` (preserving `.git/`).
+- **Threat model & metadata limits**: Unsigned SHA-256 hashes defend against accidental corruption and payload-only tampering, NOT simultaneous modification of both files and `MANIFEST.json` (encrypt/sign externally before untrusted storage). Empty directories, POSIX executable bits, and `mtime` are not restored automatically.
+- **Treat backups as private**: Even with text + binary secret scanning (`Bearer`, JWT, URL creds, Cookie/Session, bare `token:`, short passwords, Chinese `密码/密钥/令牌`, binary tokens), memory prose can still contain personal identifiers or hostnames. Never push to a public GitHub repo.

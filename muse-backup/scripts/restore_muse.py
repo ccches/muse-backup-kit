@@ -129,6 +129,9 @@ class BackupReader:
     def read_state_inventory_bytes(self) -> Optional[bytes]:
         return self._entries.get("STATE_INVENTORY.json")
 
+    def read_entry_bytes(self, rel_name: str) -> Optional[bytes]:
+        return self._entries.get(rel_name)
+
     def has_payload(self, rel_path: str) -> bool:
         return f"files/{rel_path}" in self._entries
 
@@ -188,11 +191,29 @@ def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
         elif sha256_bytes(state_bytes) != str(expected_state_sha):
             errors.append("Checksum mismatch for STATE_INVENTORY.json.")
 
+    expected_restore_sha = manifest.get("bundled_restore_script_sha256")
+    if expected_restore_sha:
+        rs_bytes = reader.read_entry_bytes("tools/restore_muse.py")
+        if rs_bytes is None:
+            errors.append("Missing tools/restore_muse.py referenced by manifest.")
+        elif sha256_bytes(rs_bytes) != str(expected_restore_sha):
+            errors.append("Checksum mismatch for tools/restore_muse.py.")
+
+    expected_handover_sha = manifest.get("handover_sha256")
+    if expected_handover_sha:
+        ho_bytes = reader.read_entry_bytes("HANDOVER.md")
+        if ho_bytes is None:
+            errors.append("Missing HANDOVER.md referenced by manifest.")
+        elif sha256_bytes(ho_bytes) != str(expected_handover_sha):
+            errors.append("Checksum mismatch for HANDOVER.md.")
+
     report = {
         "valid": len(errors) == 0,
         "snapshot_id": manifest.get("snapshot_id"),
         "created_at_utc": manifest.get("created_at_utc"),
         "has_state_inventory": reader.read_state_inventory_bytes() is not None,
+        "has_bundled_restore_script": reader.read_entry_bytes("tools/restore_muse.py") is not None,
+        "has_handover": reader.read_entry_bytes("HANDOVER.md") is not None,
         "verified_files": verified_count,
         "expected_files": len(entries),
         "errors": errors,
