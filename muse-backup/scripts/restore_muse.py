@@ -205,6 +205,7 @@ def restore_backup(
     dry_run: bool = False,
     skip_verify: bool = False,
     safety_backup: bool = True,
+    strict_target: bool = False,
 ) -> Tuple[int, Dict[str, object]]:
     reader = BackupReader(backup_path)
     manifest = reader.read_manifest()
@@ -217,6 +218,20 @@ def restore_backup(
         verify_report = {"valid": None, "skipped": True}
 
     target_root = target_dir.expanduser().resolve()
+    target_promoted_from: Optional[str] = None
+    has_workspace_prefix = any(
+        str(e.get("rel_path", "")).lower().startswith("workspace/")
+        for e in manifest.get("files", [])
+    )
+    if (
+        not strict_target
+        and has_workspace_prefix
+        and target_root.name.lower() == "workspace"
+        and target_root.parent != target_root
+    ):
+        target_promoted_from = str(target_root)
+        target_root = target_root.parent.resolve()
+
     allowed_cats = set(categories) if categories else None
 
     plan_create: List[str] = []
@@ -278,6 +293,7 @@ def restore_backup(
         "status": "dry_run" if dry_run else "restored",
         "snapshot_id": manifest.get("snapshot_id"),
         "target": str(target_root),
+        "target_promoted_from": target_promoted_from,
         "verification": verify_report,
         "safety_backup_dir": str(safety_dir) if safety_dir else None,
         "counts": {
@@ -306,6 +322,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--no-safety-backup",
         action="store_true",
         help="Disable automatic .muse-pre-restore-* safety backup before overwriting.",
+    )
+    parser.add_argument(
+        "--strict-target",
+        action="store_true",
+        help="Disable automatic target promotion when restoring a dual-layer backup into a workspace/ path.",
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
@@ -338,6 +359,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             dry_run=args.dry_run,
             skip_verify=args.skip_verify,
             safety_backup=not args.no_safety_backup,
+            strict_target=args.strict_target,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -354,6 +376,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             label = "DRY RUN" if args.dry_run else "RESTORE COMPLETE"
             c = result["counts"]
             print(f"[{label}] {result['snapshot_id']} -> {result['target']}")
+            if result.get("target_promoted_from"):
+                print(
+                    f"Target Promoted : {result['target_promoted_from']} -> {result['target']} "
+                    "(prevented workspace/workspace/ nesting for dual-layer backup)"
+                )
             print(
                 f"Summary : create={c['create']}, overwrite={c['overwrite']}, "
                 f"unchanged={c['unchanged']}, filtered_out={c['filtered_out']}"

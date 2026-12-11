@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Read-only inventory of Meta Muse state beyond plain markdown files.
 
+Supports both dual-layer (/home/hatch + /home/hatch/workspace/) and flat layouts.
 Captures structured metadata (never raw secrets) for:
-1. Spaces apps (workspace/ts-spaces/, spaces/, muse-spaces/) including DB detection (app.db)
-2. Scheduled jobs & cron definitions (workspace/cron.d/, routines/, automations/, system crontab)
-3. Running local servers / listening ports (best-effort POSIX probe, gracefully degraded if restricted)
-4. Avatar / profile visual assets & out-of-band UI/OAuth state checklist
+1. Spaces apps (ts-spaces/, spaces/, muse-spaces/ at Layer 1 or workspace/ Layer 2) + DB detection (app.db)
+2. Custom connectors (custom-connectors/ at Layer 1 or workspace/ Layer 2)
+3. Scheduled jobs & cron definitions (cron.d/, routines/, automations/ at both layers + system crontab)
+4. Running local servers / listening ports (best-effort POSIX probe, gracefully degraded if restricted)
+5. Avatar / profile visual assets & out-of-band UI/OAuth state checklist
 
 Zero external dependencies (Python 3.8+ stdlib only).
 """
@@ -22,7 +24,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -30,10 +32,13 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from discover_muse import (  # noqa: E402
     AUTOMATION_DIRS,
+    CONNECTOR_TOP_DIRS,
     DB_FILE_GLOBS,
     EXCLUDED_DIRS,
+    LAYER2_DIR_NAMES,
     SPACES_DIRS,
     _matches_any,
+    detect_layout,
     find_workspace,
     is_credential_file,
 )
@@ -62,90 +67,166 @@ def _redact_preview(text: str) -> str:
     return INLINE_SECRET_SUB.sub("[REDACTED]", text)
 
 
+def _layer_roots(root: Path) -> List[Tuple[str, Path]]:
+    """Return Layer 1 (prefix='') and any Layer 2 workspace/ subdir (prefix='workspace/')."""
+    roots: List[Tuple[str, Path]] = [("", root)]
+    for sub_name in sorted(LAYER2_DIR_NAMES):
+        sub = root / sub_name
+        if sub.is_dir() and not sub.is_symlink():
+            roots.append((f"{sub_name}/", sub))
+    return roots
+
+
 def inventory_spaces(workspace: Path) -> List[Dict[str, object]]:
     spaces_found: List[Dict[str, object]] = []
-    for folder_name in sorted(SPACES_DIRS):
-        root = workspace / folder_name
-        if not root.is_dir():
-            continue
-        for entry in sorted(root.iterdir()):
-            if not entry.is_dir() or entry.is_symlink() or entry.name in EXCLUDED_DIRS:
+    seen_roots = set()
+
+    for prefix, base in _layer_roots(workspace):
+        for folder_name in sorted(SPACES_DIRS):
+            root = base / folder_name
+            if not root.is_dir() or root.is_symlink():
                 continue
+            for entry in sorted(root.iterdir()):
+                if not entry.is_dir() or entry.is_symlink() or entry.name in EXCLUDED_DIRS:
+                    continue
+                rel_space_root = f"{prefix}{folder_name}/{entry.name}"
+                if rel_space_root in seen_roots:
+                    continue
+                seen_roots.add(rel_space_root)
 
-            code_files = 0
-            code_bytes = 0
-            db_files: List[Dict[str, object]] = []
-            entrypoints: List[str] = []
-            has_package_json = False
+                code_files = 0
+                code_bytes = 0
+                db_files: List[Dict[str, object]] = []
+                entrypoints: List[str] = []
+                has_package_json = False
 
-            for cur, dirs, files in os.walk(entry, topdown=True, followlinks=False):
-                dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not (Path(cur) / d).is_symlink()]
-                for fname in sorted(files):
-                    fpath = Path(cur) / fname
-                    if fpath.is_symlink():
-                        continue
-                    rel = fpath.relative_to(entry).as_posix()
-                    try:
-                        sz = fpath.stat().st_size
-                    except OSError:
-                        continue
+                for cur, dirs, files in os.walk(entry, topdown=True, followlinks=False):
+                    dirs[:] = [
+                        d
+                        for d in dirs
+                        if d not in EXCLUDED_DIRS and not (Path(cur) / d).is_symlink()
+                    ]
+                    for fname in sorted(files):
+                        fpath = Path(cur) / fname
+                        if fpath.is_symlink():
+                            continue
+                        rel = fpath.relative_to(entry).as_posix()
+                        try:
+                            sz = fpath.stat().st_size
+                        except OSError:
+                            continue
 
-                    if _matches_any(fname, rel, DB_FILE_GLOBS):
-                        db_files.append({"rel_path": f"{folder_name}/{entry.name}/{rel}", "size": sz})
-                    else:
-                        code_files += 1
-                        code_bytes += sz
-                        if fname == "package.json" and "/" not in rel:
-                            has_package_json = True
-                        if fname in {"index.ts", "index.tsx", "server.ts", "server.js", "app.py", "main.py"} and rel.count("/") <= 1:
-                            entrypoints.append(rel)
+                        if _matches_any(fname, rel, DB_FILE_GLOBS):
+                            db_files.append(
+                                {"rel_path": f"{rel_space_root}/{rel}", "size": sz}
+                            )
+                        else:
+                            code_files += 1
+                            code_bytes += sz
+                            if fname == "package.json" and "/" not in rel:
+                                has_package_json = True
+                            if (
+                                fname
+                                in {
+                                    "index.ts",
+                                    "index.tsx",
+                                    "server.ts",
+                                    "server.js",
+                                    "app.py",
+                                    "main.py",
+                                }
+                                and rel.count("/") <= 1
+                            ):
+                                entrypoints.append(rel)
 
-            spaces_found.append(
-                {
-                    "name": entry.name,
-                    "root_dir": f"{folder_name}/{entry.name}",
-                    "code_files": code_files,
-                    "code_bytes": code_bytes,
-                    "has_package_json": has_package_json,
-                    "entrypoints": entrypoints,
-                    "databases": db_files,
-                    "stateful_db_warning": bool(db_files),
-                }
-            )
+                spaces_found.append(
+                    {
+                        "name": entry.name,
+                        "root_dir": rel_space_root,
+                        "code_files": code_files,
+                        "code_bytes": code_bytes,
+                        "has_package_json": has_package_json,
+                        "entrypoints": entrypoints,
+                        "databases": db_files,
+                        "stateful_db_warning": bool(db_files),
+                    }
+                )
     return spaces_found
+
+
+def inventory_custom_connectors(workspace: Path) -> List[Dict[str, object]]:
+    connectors: List[Dict[str, object]] = []
+    seen = set()
+
+    for prefix, base in _layer_roots(workspace):
+        for folder_name in sorted(CONNECTOR_TOP_DIRS):
+            root = base / folder_name
+            if not root.is_dir() or root.is_symlink():
+                continue
+            for entry in sorted(root.iterdir()):
+                if entry.is_symlink() or entry.name in EXCLUDED_DIRS:
+                    continue
+                rel_entry = f"{prefix}{folder_name}/{entry.name}"
+                if rel_entry in seen:
+                    continue
+                seen.add(rel_entry)
+
+                if entry.is_dir():
+                    file_count = sum(
+                        1
+                        for cur, dirs, files in os.walk(entry, topdown=True, followlinks=False)
+                        for f in files
+                        if not (Path(cur) / f).is_symlink()
+                        and not is_credential_file(f, (Path(cur) / f).relative_to(workspace).as_posix())
+                    )
+                    connectors.append(
+                        {"name": entry.name, "rel_path": rel_entry, "kind": "dir", "files": file_count}
+                    )
+                elif entry.is_file() and not is_credential_file(entry.name, rel_entry):
+                    connectors.append(
+                        {"name": entry.name, "rel_path": rel_entry, "kind": "file", "files": 1}
+                    )
+    return connectors
 
 
 def inventory_cron_and_routines(workspace: Path, probe_runtime: bool = True) -> Dict[str, object]:
     workspace_jobs: List[Dict[str, object]] = []
-    for folder_name in sorted(AUTOMATION_DIRS):
-        root = workspace / folder_name
-        if not root.is_dir():
-            continue
-        for cur, dirs, files in os.walk(root, topdown=True, followlinks=False):
-            dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
-            for fname in sorted(files):
-                fpath = Path(cur) / fname
-                if fpath.is_symlink() or is_credential_file(fname, fpath.relative_to(workspace).as_posix()):
-                    continue
-                rel = fpath.relative_to(workspace).as_posix()
-                preview_lines: List[str] = []
-                try:
-                    raw = fpath.read_text(encoding="utf-8", errors="replace")
-                    for line in raw.splitlines():
-                        stripped = line.strip()
-                        if stripped and not stripped.startswith("#"):
-                            preview_lines.append(_redact_preview(stripped[:160]))
-                        if len(preview_lines) >= 6:
-                            break
-                except OSError:
-                    pass
-                workspace_jobs.append(
-                    {
-                        "rel_path": rel,
-                        "source": folder_name,
-                        "preview": preview_lines,
-                    }
-                )
+    seen_rel = set()
+
+    for prefix, base in _layer_roots(workspace):
+        for folder_name in sorted(AUTOMATION_DIRS):
+            root = base / folder_name
+            if not root.is_dir() or root.is_symlink():
+                continue
+            for cur, dirs, files in os.walk(root, topdown=True, followlinks=False):
+                dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
+                for fname in sorted(files):
+                    fpath = Path(cur) / fname
+                    if fpath.is_symlink():
+                        continue
+                    rel = fpath.relative_to(workspace).as_posix()
+                    if rel in seen_rel or is_credential_file(fname, rel):
+                        continue
+                    seen_rel.add(rel)
+
+                    preview_lines: List[str] = []
+                    try:
+                        raw = fpath.read_text(encoding="utf-8", errors="replace")
+                        for line in raw.splitlines():
+                            stripped = line.strip()
+                            if stripped and not stripped.startswith("#"):
+                                preview_lines.append(_redact_preview(stripped[:160]))
+                            if len(preview_lines) >= 6:
+                                break
+                    except OSError:
+                        pass
+                    workspace_jobs.append(
+                        {
+                            "rel_path": rel,
+                            "source": f"{prefix}{folder_name}",
+                            "preview": preview_lines,
+                        }
+                    )
 
     system_crontab: Dict[str, object] = {"status": "skipped", "entries": []}
     if probe_runtime and platform.system() != "Windows":
@@ -250,10 +331,13 @@ def inventory_servers(probe_runtime: bool = True) -> Dict[str, object]:
 
 def inventory_avatars(workspace: Path) -> List[Dict[str, object]]:
     found: List[Dict[str, object]] = []
-    search_dirs = [workspace, workspace / "assets", workspace / "images", workspace / "media", workspace / "profile"]
+    search_dirs: List[Path] = []
+    for _, base in _layer_roots(workspace):
+        search_dirs.extend([base, base / "assets", base / "images", base / "media", base / "profile"])
+
     seen = set()
     for d in search_dirs:
-        if not d.is_dir():
+        if not d.is_dir() or d.is_symlink():
             continue
         try:
             entries = sorted(d.iterdir())
@@ -279,7 +363,9 @@ def inventory_avatars(workspace: Path) -> List[Dict[str, object]]:
 
 def build_state_inventory(workspace: Path, probe_runtime: bool = True) -> Dict[str, object]:
     workspace = workspace.resolve()
+    layout = detect_layout(workspace)
     spaces = inventory_spaces(workspace)
+    connectors = inventory_custom_connectors(workspace)
     cron_info = inventory_cron_and_routines(workspace, probe_runtime=probe_runtime)
     servers = inventory_servers(probe_runtime=probe_runtime)
     avatars = inventory_avatars(workspace)
@@ -299,7 +385,10 @@ def build_state_inventory(workspace: Path, probe_runtime: bool = True) -> Dict[s
         {
             "item": "Connected OAuth Integrations / Connectors",
             "status": "manual_reauth_required",
-            "note": "OAuth grants (Google Drive, Gmail, Calendar, Notion, Instagram, etc.) live outside workspace files and must be re-connected after migration.",
+            "note": (
+                f"Detected {len(connectors)} local custom connector(s) (backed up in core profile). "
+                "OAuth grants (Google Drive, Gmail, Calendar, Notion, Instagram, etc.) live outside workspace files and must be re-connected after migration."
+            ),
         },
         {
             "item": "Excluded Credential & API Key Files",
@@ -318,7 +407,13 @@ def build_state_inventory(workspace: Path, probe_runtime: bool = True) -> Dict[s
         },
         {
             "item": "Scheduled Cron / Loop Jobs & Background Servers",
-            "status": "detected" if (cron_info["workspace_files"] or cron_info["system_crontab"]["entries"] or servers["listening_ports"]) else "none_detected",
+            "status": "detected"
+            if (
+                cron_info["workspace_files"]
+                or cron_info["system_crontab"]["entries"]
+                or servers["listening_ports"]
+            )
+            else "none_detected",
             "note": "Restoring cron.d/ files does not automatically register runtime loops or restart servers. Review STATE_INVENTORY.json before re-enabling schedules.",
         },
     ]
@@ -326,8 +421,10 @@ def build_state_inventory(workspace: Path, probe_runtime: bool = True) -> Dict[s
     return {
         "captured_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "workspace": str(workspace),
+        "layout": layout,
         "platform": platform.system(),
         "spaces": spaces,
+        "custom_connectors": connectors,
         "cron_and_routines": cron_info,
         "running_servers": servers,
         "avatar_assets": avatars,
@@ -336,13 +433,18 @@ def build_state_inventory(workspace: Path, probe_runtime: bool = True) -> Dict[s
 
 
 def print_human_inventory(inv: Dict[str, object]) -> None:
-    print(f"Runtime State Inventory : {inv['workspace']} ({inv['platform']})")
+    layout_type = inv.get("layout", {}).get("type", "unknown")
+    print(f"Runtime State Inventory : {inv['workspace']} ({inv['platform']}, layout={layout_type})")
     print(f"  Spaces detected       : {len(inv['spaces'])}")
     for sp in inv["spaces"]:
         db_note = f", DBs={len(sp['databases'])}" if sp["databases"] else ""
         print(f"    - {sp['root_dir']} ({sp['code_files']} code files{db_note})")
         for db in sp["databases"]:
             print(f"        [DB] {db['rel_path']} ({db['size']} bytes)")
+
+    print(f"  Custom Connectors     : {len(inv['custom_connectors'])}")
+    for conn in inv["custom_connectors"][:8]:
+        print(f"    - {conn['rel_path']} ({conn['files']} file(s))")
 
     cron = inv["cron_and_routines"]
     print(
@@ -364,9 +466,14 @@ def print_human_inventory(inv: Dict[str, object]) -> None:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Inventory Meta Muse Spaces, cron jobs, running servers, and out-of-band state."
+        description="Inventory Meta Muse Spaces, connectors, cron jobs, running servers, and out-of-band state."
     )
-    parser.add_argument("--workspace", help="Explicit path to Muse workspace root.")
+    parser.add_argument("--workspace", help="Explicit path to Muse root (or workspace/ subdir).")
+    parser.add_argument(
+        "--strict-root",
+        action="store_true",
+        help="Disable automatic promotion from <root>/workspace to <root>.",
+    )
     parser.add_argument(
         "--skip-runtime-probes",
         action="store_true",
@@ -376,7 +483,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        workspace, _, _ = find_workspace(args.workspace)
+        workspace, _, _, _ = find_workspace(args.workspace, strict_root=args.strict_root)
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

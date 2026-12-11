@@ -1,18 +1,28 @@
 #!/usr/bin/env python3
 """Discover a Meta Muse (or compatible agent) workspace and inventory backup candidates.
 
-Understands real Meta Muse Secure VM layout:
-- Core (backed up by default under --profile core):
-    core_identity : SOUL.md, IDENTITY.md, USER.md, AGENTS.md, TOOLS.md, HEARTBEAT.md, etc.
-    memory        : MEMORY.md and human-authored memory/ journals (excluding derived/index/db)
-    skills        : custom-skills/, skills/, .agents/skills/, .muse/skills/
-    automations   : cron.d/, routines/, automations/, cron/, schedules/, workflows/, hooks/
-    configs       : non-secret config files & rules
-- Opt-in zones (excluded by default under --profile core; enable via --include or --profile):
-    derived_memory  : memory/derived/, memory/index/, embeddings, memory caches & indexes
-    spaces_code     : ts-spaces/, spaces/, muse-spaces/ source code (excluding DBs & caches)
-    spaces_data     : app.db, *.sqlite*, and runtime data/ inside Spaces
-    workspace_files : other miscellaneous user files in the workspace
+Natively handles Meta Muse's REAL two-layer Secure VM layout (e.g. /home/hatch) as well as
+flat single-layer agent workspaces:
+
+  Two-layer layout (real Meta Muse Secure VM):
+    <muse_root>/                         (Layer 1: e.g. /home/hatch or $HOME)
+      ├── SOUL.md, IDENTITY.md, USER.md, MEMORY.md, AGENTS.md, TOOLS.md
+      ├── memory/                        (curated logs; derived/index separated)
+      └── workspace/                     (Layer 2: working directory)
+          ├── custom-skills/             -> skills (Core)
+          ├── custom-connectors/         -> connectors (Core)
+          ├── cron.d/                    -> automations (Core)
+          ├── memory/                    -> memory (Core; derived/index separated)
+          └── ts-spaces/<app>/           -> spaces_code (Opt-in), app.db -> spaces_data (Opt-in)
+
+  Single-layer / flat layout:
+    All of the above directly at <muse_root>/ — also supported seamlessly.
+
+Backup scope model:
+- Core (included by default under --profile core):
+    core_identity, memory, skills, connectors, automations, configs
+- Opt-in zones (excluded by default under --profile core):
+    derived_memory, spaces_code, spaces_data, workspace_files
 
 Zero external dependencies (Python 3.8+ stdlib only). Read-only: never modifies workspace files.
 """
@@ -82,6 +92,7 @@ DERIVED_MEMORY_FILE_GLOBS = (
 )
 
 SKILL_TOP_DIRS = {"skills", "custom-skills", "custom_skills"}
+CONNECTOR_TOP_DIRS = {"custom-connectors", "custom_connectors", "connectors"}
 AUTOMATION_DIRS = {
     "cron.d",
     "routines",
@@ -94,6 +105,12 @@ AUTOMATION_DIRS = {
 SPACES_DIRS = {"ts-spaces", "spaces", "muse-spaces"}
 CONFIG_DIRS = {"config", "configs"}
 CONFIG_EXTENSIONS = {".json", ".yaml", ".yml", ".toml", ".ini", ".cfg"}
+
+# Known Layer-2 wrapper directory name in Meta Muse VMs (/home/hatch/workspace)
+LAYER2_DIR_NAMES = {"workspace"}
+
+# Agent-owned hidden directories that SHOULD still be traversed when scanning a home root
+ALLOWED_AGENT_HIDDEN_DIRS = {".agents", ".agent", ".muse", ".claude"}
 
 DB_FILE_GLOBS = (
     "app.db",
@@ -109,6 +126,7 @@ DB_FILE_GLOBS = (
     "*.sqlite3-shm",
 )
 
+# Directories never traversed (caches, VCS, OS/home runtime & package managers)
 EXCLUDED_DIRS = {
     ".git",
     ".hg",
@@ -137,6 +155,40 @@ EXCLUDED_DIRS = {
     "muse-backups",
     ".Trash",
     "$RECYCLE.BIN",
+    # Linux/macOS home dotfiles & toolchain caches when root is /home/hatch or $HOME
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".gcp",
+    ".kube",
+    ".docker",
+    ".pki",
+    ".local",
+    ".config",
+    ".npm",
+    ".pnpm-store",
+    ".yarn",
+    ".bun",
+    ".nvm",
+    ".fnm",
+    ".cargo",
+    ".rustup",
+    ".pyenv",
+    ".conda",
+    ".m2",
+    ".gradle",
+    ".go",
+    ".mozilla",
+    ".chromium",
+    ".vscode",
+    ".vscode-server",
+    ".cursor-server",
+    ".ipython",
+    ".jupyter",
+    ".secrets",
+    "secrets",
+    "lost+found",
 }
 
 EXCLUDED_DIR_PREFIXES = (".muse-pre-restore-",)
@@ -235,12 +287,30 @@ JUNK_FILE_GLOBS = (
     "muse-backup-*.zip",
     "muse-backup-*.tar.gz",
     "muse-backup-*.tgz",
+    # Shell / home history and runtime dotfiles
+    ".bash_history",
+    ".zsh_history",
+    ".sh_history",
+    ".python_history",
+    ".node_repl_history",
+    ".lesshst",
+    ".viminfo",
+    ".wget-hsts",
+    ".bash_logout",
+    ".bashrc",
+    ".profile",
+    ".bash_profile",
+    ".zshrc",
+    ".zprofile",
+    ".sudo_as_admin_successful",
+    ".motd_shown",
 )
 
 CORE_CATEGORIES = (
     "core_identity",
     "memory",
     "skills",
+    "connectors",
     "automations",
     "configs",
 )
@@ -277,22 +347,36 @@ class ExcludedFile:
     category: Optional[str] = None
 
 
-def _score_candidate(path: Path) -> Tuple[int, List[str]]:
+def _dir_signals(path: Path) -> Tuple[int, List[str], bool]:
+    """Return (score, matched_anchor_names, has_identity_files) for a single directory level."""
     if not path.is_dir():
-        return 0, []
+        return 0, [], False
     score = 0
     hits: List[str] = []
+    has_identity = False
     try:
         entries = {entry.name.lower(): entry for entry in path.iterdir()}
     except OSError:
-        return 0, []
+        return 0, [], False
 
     for anchor in ANCHOR_FILES:
         if anchor in entries and entries[anchor].is_file():
-            score += 3 if anchor in {"soul.md", "memory.md", "identity.md"} else 2
+            score += 4 if anchor in {"soul.md", "memory.md", "identity.md"} else 2
             hits.append(entries[anchor].name)
+            has_identity = True
 
-    for folder in ("memory", "skills", "custom-skills", "cron.d", "ts-spaces", "spaces", "routines", "automations"):
+    signal_dirs = (
+        "memory",
+        "skills",
+        "custom-skills",
+        "custom-connectors",
+        "cron.d",
+        "ts-spaces",
+        "spaces",
+        "routines",
+        "automations",
+    )
+    for folder in signal_dirs:
         if folder in entries and entries[folder].is_dir():
             score += 2
             hits.append(f"{entries[folder].name}/")
@@ -301,23 +385,84 @@ def _score_candidate(path: Path) -> Tuple[int, List[str]]:
         score += 2
         hits.append(".agents/skills/")
 
-    return score, sorted(hits)
+    return score, sorted(hits), has_identity
 
 
-def find_workspace(explicit_path: Optional[str] = None) -> Tuple[Path, bool, List[str]]:
-    """Locate the most likely Muse workspace root.
+def _score_candidate(path: Path) -> Tuple[int, List[str], str]:
+    """Score a candidate Muse root, accounting for both flat and two-layer (<root>/workspace/) layouts.
 
-    Returns (workspace_path, anchors_found, matched_anchors).
+    Returns (score, matched_anchors, layout_type) where layout_type is 'dual_layer' or 'flat'.
+    """
+    score1, hits1, has_id1 = _dir_signals(path)
+    ws_sub = path / "workspace"
+    if ws_sub.is_dir() and not ws_sub.is_symlink():
+        score2, hits2, _ = _dir_signals(ws_sub)
+        if score1 > 0 and score2 > 0:
+            # Strong dual-layer bonus: Layer 1 holds identity/memory AND Layer 2 holds workspace/ dirs
+            combined_hits = hits1 + [f"workspace/{h}" for h in hits2]
+            return score1 + score2 + 6, combined_hits, "dual_layer"
+        if score2 > 0 and has_id1:
+            combined_hits = hits1 + [f"workspace/{h}" for h in hits2]
+            return score1 + score2 + 4, combined_hits, "dual_layer"
+    return score1, hits1, "flat"
+
+
+def detect_layout(root: Path) -> Dict[str, object]:
+    """Inspect a resolved Muse root and report whether it is dual-layer or flat."""
+    root = root.resolve()
+    _, hits1, has_id1 = _dir_signals(root)
+    ws_sub = root / "workspace"
+    if ws_sub.is_dir() and not ws_sub.is_symlink():
+        score2, hits2, _ = _dir_signals(ws_sub)
+        if score2 > 0 and (has_id1 or hits1):
+            return {
+                "type": "dual_layer",
+                "root": str(root),
+                "layer2_dir": str(ws_sub),
+                "layer1_anchors": hits1,
+                "layer2_anchors": [f"workspace/{h}" for h in hits2],
+            }
+    return {
+        "type": "flat",
+        "root": str(root),
+        "layer2_dir": None,
+        "layer1_anchors": hits1,
+        "layer2_anchors": [],
+    }
+
+
+def find_workspace(
+    explicit_path: Optional[str] = None,
+    strict_root: bool = False,
+) -> Tuple[Path, bool, List[str], Dict[str, object]]:
+    """Locate the Muse root directory (supporting dual-layer /home/hatch + workspace/ layouts).
+
+    If explicit_path points at <parent>/workspace while <parent> holds Layer-1 SOUL.md/MEMORY.md,
+    automatically promotes to <parent> unless strict_root=True, preventing half-missing backups.
+
+    Returns (root_path, anchors_found, matched_anchors, layout_info).
     """
     if explicit_path:
         p = Path(explicit_path).expanduser().resolve()
         if not p.is_dir():
             raise FileNotFoundError(f"Workspace path does not exist or is not a directory: {p}")
-        score, hits = _score_candidate(p)
-        return p, score > 0, hits
+
+        promoted_from: Optional[str] = None
+        if not strict_root and p.name.lower() in LAYER2_DIR_NAMES and p.parent != p:
+            _, _, parent_has_id = _dir_signals(p.parent)
+            _, _, child_has_id = _dir_signals(p)
+            if parent_has_id and not child_has_id:
+                promoted_from = str(p)
+                p = p.parent.resolve()
+
+        score, hits, _ = _score_candidate(p)
+        layout = detect_layout(p)
+        if promoted_from:
+            layout["promoted_from"] = promoted_from
+        return p, score > 0, hits, layout
 
     candidates: List[Path] = []
-    for env_var in ("MUSE_WORKSPACE", "AGENT_WORKSPACE", "WORKSPACE"):
+    for env_var in ("MUSE_HOME", "MUSE_WORKSPACE", "AGENT_WORKSPACE", "WORKSPACE"):
         val = os.environ.get(env_var)
         if val:
             candidates.append(Path(val).expanduser())
@@ -327,13 +472,15 @@ def find_workspace(explicit_path: Optional[str] = None) -> Tuple[Path, bool, Lis
     candidates.extend(
         [
             cwd,
+            cwd.parent if cwd.name.lower() in LAYER2_DIR_NAMES else cwd,
+            Path("/home/hatch"),
+            home,
             cwd / "workspace",
             home / "workspace",
             Path("/workspace"),
             home / ".muse",
             home / "muse",
             home / ".openclaw" / "workspace",
-            home,
         ]
     )
 
@@ -350,16 +497,17 @@ def find_workspace(explicit_path: Optional[str] = None) -> Tuple[Path, bool, Lis
         if resolved in seen:
             continue
         seen.add(resolved)
-        score, hits = _score_candidate(resolved)
+        score, hits, _ = _score_candidate(resolved)
         if score > best_score:
             best_score = score
             best_path = resolved
             best_hits = hits
 
     if best_path is not None:
-        return best_path, True, best_hits
+        return best_path, True, best_hits, detect_layout(best_path)
 
-    return cwd.resolve(), False, []
+    fallback = cwd.resolve()
+    return fallback, False, [], detect_layout(fallback)
 
 
 def _matches_any(name: str, rel_posix: str, patterns: Sequence[str]) -> bool:
@@ -390,19 +538,18 @@ def _is_db_file(name: str, rel_posix: str) -> bool:
     return _matches_any(name, rel_posix, DB_FILE_GLOBS)
 
 
-def classify_file(rel_posix: str) -> str:
-    parts = Path(rel_posix).parts
-    parts_l = [p.lower() for p in parts]
+def _classify_logical_parts(parts_l: Sequence[str], rel_posix: str) -> str:
+    """Classify normalized path segments (after optional leading 'workspace/' unwrap)."""
     filename_l = parts_l[-1]
 
-    # Top-level canonical markdown files
+    # Top-level canonical markdown files (at Layer 1 root or Layer 2 workspace/ root)
     if len(parts_l) == 1:
         if filename_l in MEMORY_ROOT_FILES:
             return "memory"
         if filename_l in CORE_IDENTITY_FILES:
             return "core_identity"
 
-    # Derived memory folders anywhere at top level
+    # Derived memory folders anywhere at layer root
     if parts_l[0] in DERIVED_MEMORY_DIR_NAMES:
         return "derived_memory"
 
@@ -416,20 +563,26 @@ def classify_file(rel_posix: str) -> str:
             return "derived_memory"
         return "memory"
 
-    # Skills directories (including Meta Muse's workspace/custom-skills/)
+    # Skills directories (custom-skills/, skills/, .agents/skills/, etc.)
     if parts_l[0] in SKILL_TOP_DIRS:
         return "skills"
-    if len(parts_l) >= 2 and parts_l[0] in {".agents", ".agent", ".muse", ".claude"}:
+    if len(parts_l) >= 2 and parts_l[0] in ALLOWED_AGENT_HIDDEN_DIRS:
         if parts_l[1] in SKILL_TOP_DIRS:
             return "skills"
+        if parts_l[1] in CONNECTOR_TOP_DIRS:
+            return "connectors"
         if parts_l[1] in {"rules", "config"}:
             return "configs"
 
-    # Automations & scheduled tasks (including Meta Muse's workspace/cron.d/)
+    # Custom Connectors (custom-connectors/, connectors/)
+    if parts_l[0] in CONNECTOR_TOP_DIRS:
+        return "connectors"
+
+    # Automations & scheduled tasks (cron.d/, routines/, automations/, etc.)
     if parts_l[0] in AUTOMATION_DIRS:
         return "automations"
 
-    # Meta Muse Spaces (workspace/ts-spaces/ or workspace/spaces/)
+    # Meta Muse Spaces (ts-spaces/, spaces/, muse-spaces/)
     if parts_l[0] in SPACES_DIRS:
         if _is_db_file(filename_l, rel_posix):
             return "spaces_data"
@@ -449,6 +602,19 @@ def classify_file(rel_posix: str) -> str:
         return "configs"
 
     return "workspace_files"
+
+
+def classify_file(rel_posix: str) -> str:
+    """Classify a workspace-relative POSIX path, supporting both flat and dual-layer workspace/ paths."""
+    parts_l = [p.lower() for p in Path(rel_posix).parts]
+    if not parts_l:
+        return "workspace_files"
+
+    # Dual-layer support: unwrap leading 'workspace/' when classifying, while preserving original rel_posix
+    if parts_l[0] in LAYER2_DIR_NAMES and len(parts_l) >= 2:
+        return _classify_logical_parts(parts_l[1:], rel_posix)
+
+    return _classify_logical_parts(parts_l, rel_posix)
 
 
 def resolve_categories(
@@ -489,7 +655,7 @@ def scan_workspace(
     extra_exclude_globs: Sequence[str] = (),
     exclude_paths: Sequence[Path] = (),
 ) -> Tuple[List[DiscoveredFile], List[ExcludedFile]]:
-    """Walk the workspace and partition files into included vs excluded lists."""
+    """Walk the Muse root (Layer 1 + Layer 2 workspace/) and partition files into included vs excluded."""
     workspace = workspace.resolve()
     max_bytes = int(max_file_mb * 1024 * 1024) if max_file_mb > 0 else 0
     allowed_categories = (
@@ -507,6 +673,7 @@ def scan_workspace(
 
     for root, dirs, files in os.walk(workspace, topdown=True, followlinks=False):
         root_path = Path(root)
+        at_root_level = root_path == workspace
 
         # Prune excluded directories in-place
         kept_dirs: List[str] = []
@@ -517,6 +684,9 @@ def scan_workspace(
                 excluded.append(ExcludedFile(rel_path=rel + "/", reason="symlink_dir_skipped", size=0))
                 continue
             if d in EXCLUDED_DIRS or any(d.startswith(pref) for pref in EXCLUDED_DIR_PREFIXES):
+                continue
+            # At Layer-1 root (e.g. /home/hatch), skip unknown hidden dot-directories except agent dirs
+            if at_root_level and d.startswith(".") and d.lower() not in ALLOWED_AGENT_HIDDEN_DIRS:
                 continue
             try:
                 d_res = d_path.resolve()
@@ -602,6 +772,7 @@ def summarize_inventory(
     excluded: List[ExcludedFile],
     profile: str = "core",
     selected_categories: Optional[Sequence[str]] = None,
+    layout: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
     by_category: Dict[str, Dict[str, object]] = {}
     for cat in ALL_CATEGORIES:
@@ -626,6 +797,7 @@ def summarize_inventory(
 
     return {
         "workspace": str(workspace),
+        "layout": layout or detect_layout(workspace),
         "profile": profile,
         "selected_categories": list(selected_categories) if selected_categories else list(CORE_CATEGORIES),
         "anchors_found": anchors_found,
@@ -649,13 +821,16 @@ def _human_size(num_bytes: int) -> str:
 
 
 def print_human_report(summary: Dict[str, object]) -> None:
-    print(f"Muse Workspace : {summary['workspace']}")
+    layout = summary.get("layout", {})
+    print(f"Muse Root      : {summary['workspace']}  [layout={layout.get('type', 'unknown')}]")
+    if layout.get("promoted_from"):
+        print(f"Auto-Promoted  : from {layout['promoted_from']} -> parent root (captures both Layer 1 + workspace/)")
     print(f"Active Profile : {summary['profile']} ({', '.join(summary['selected_categories'])})")
     anchors = summary["matched_anchors"]
     if summary["anchors_found"]:
         print(f"Anchors Found  : {', '.join(anchors)}")
     else:
-        print("Anchors Found  : NONE (warning: no SOUL.md/MEMORY.md/skills found at root; pass --workspace <path>)")
+        print("Anchors Found  : NONE (warning: no SOUL.md/MEMORY.md/skills found; pass --workspace <path>)")
 
     print(
         f"Included Files : {summary['total_included_files']} "
@@ -700,7 +875,12 @@ def print_human_report(summary: Dict[str, object]) -> None:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Discover Meta Muse workspace files for backup.")
-    parser.add_argument("--workspace", help="Explicit path to Muse workspace root.")
+    parser.add_argument("--workspace", help="Explicit path to Muse root (or workspace/ subdir).")
+    parser.add_argument(
+        "--strict-root",
+        action="store_true",
+        help="Disable automatic promotion from <root>/workspace to <root>.",
+    )
     parser.add_argument(
         "--profile",
         choices=tuple(BACKUP_PROFILES.keys()),
@@ -720,7 +900,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        workspace, anchors_found, matched_anchors = find_workspace(args.workspace)
+        workspace, anchors_found, matched_anchors, layout = find_workspace(
+            args.workspace, strict_root=args.strict_root
+        )
         opt_in = [z.strip() for z in args.include.split(",") if z.strip()] if args.include else None
         explicit = [c.strip() for c in args.categories.split(",") if c.strip()] if args.categories else None
         selected = resolve_categories(profile=args.profile, include_opt_in=opt_in, explicit_categories=explicit)
@@ -741,6 +923,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         excluded,
         profile=args.profile if not explicit else "custom",
         selected_categories=selected,
+        layout=layout,
     )
 
     if args.json:

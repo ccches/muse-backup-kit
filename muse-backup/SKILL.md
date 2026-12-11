@@ -12,8 +12,8 @@ description: >-
 license: MIT
 metadata:
   author: ccches
-  version: "1.1.0"
-  compatibility: "Meta Muse Secure VM, Agent Skills compatible runtimes (Python 3.8+ stdlib only)"
+  version: "1.2.0"
+  compatibility: "Meta Muse Secure VM (dual-layer /home/hatch + workspace/ & flat layouts), Python 3.8+ stdlib only"
 ---
 
 # Muse Backup & Restore (`muse-backup`)
@@ -34,23 +34,26 @@ Determine whether the user wants to **Backup**, **Inventory**, **Verify**, or **
 
 ---
 
-## Scope Model: Core (Default) + Opt-In Zones
+## Scope Model: Dual-Layer Layout + Core (Default) + Opt-In Zones
 
-By default (`--profile core`), only clean, portable core agent state is included:
+Meta Muse Secure VMs typically use a **two-layer layout** (`/home/hatch/` holding `SOUL.md`, `MEMORY.md`, `memory/` at Layer 1, and `/home/hatch/workspace/` holding `custom-skills/`, `custom-connectors/`, `cron.d/`, `ts-spaces/` at Layer 2). All scripts detect and preserve both layers automatically (and also support flat single-layer workspaces). Passing `--workspace /home/hatch/workspace` automatically promotes to `/home/hatch` so Layer-1 files are never silently missed (pass `--strict-root` to disable).
 
-| Zone | Default? | What It Covers |
+By default (`--profile core`), only clean, portable core agent state is included across both layers:
+
+| Zone | Default? | What It Covers (Layer 1 & `workspace/` Layer 2) |
 | :--- | :--- | :--- |
 | `core_identity` | **Core (Included)** | `SOUL.md`, `IDENTITY.md`, `USER.md`, `AGENTS.md`, `TOOLS.md`, `HEARTBEAT.md`, `BOOTSTRAP.md` |
-| `memory` | **Core (Included)** | `MEMORY.md` and human-authored markdown logs under `memory/`, `journal/`, `notes/` |
-| `skills` | **Core (Included)** | `custom-skills/`, `skills/`, `.agents/skills/`, `.muse/skills/` |
-| `automations` | **Core (Included)** | `cron.d/`, `routines/`, `automations/`, `cron/`, `schedules/`, `workflows/`, `hooks/` |
+| `memory` | **Core (Included)** | `MEMORY.md` and human-authored markdown logs under `memory/`, `workspace/memory/`, `journal/`, `notes/` |
+| `skills` | **Core (Included)** | `custom-skills/`, `workspace/custom-skills/`, `skills/`, `.agents/skills/`, `.muse/skills/` |
+| `connectors` | **Core (Included)** | `custom-connectors/`, `workspace/custom-connectors/`, `connectors/` |
+| `automations` | **Core (Included)** | `cron.d/`, `workspace/cron.d/`, `routines/`, `automations/`, `cron/`, `schedules/`, `workflows/`, `hooks/` |
 | `configs` | **Core (Included)** | Non-secret config files under `config/`, `.agents/rules/`, top-level JSON/YAML/TOML |
-| `derived_memory` | Opt-in (`--include`) | Derived memory caches/indexes/embeddings (`memory/derived/`, `memory/index/`, `*.faiss`, `memory.db`) |
-| `spaces_code` | Opt-in (`--include`) | Muse Spaces source code (`ts-spaces/`, `spaces/`) excluding databases & build caches |
+| `derived_memory` | Opt-in (`--include`) | Derived memory caches/indexes/embeddings (`memory/derived/`, `workspace/memory/derived/`, `memory/index/`, `*.faiss`, `memory.db`) |
+| `spaces_code` | Opt-in (`--include`) | Muse Spaces source code (`ts-spaces/`, `workspace/ts-spaces/`, `spaces/`) excluding databases & build caches |
 | `spaces_data` | Opt-in (`--include`) | Space databases & runtime data (`app.db`, `*.sqlite*`, `ts-spaces/*/data/`) |
 | `workspace_files` | Opt-in (`--include`) | Other miscellaneous workspace files/scripts |
 
-**Always excluded (security & hygiene):** `.env`, `api-key*`, `api_key*`, `*.pem`, `*.key`, `id_rsa*`, `*credential*`, `secret*`, `token*`, `node_modules/`, `__pycache__/`, `.venv/`, `.git/`, `.next/`, `dist/`, lockfiles, and previous backup archives.
+**Always excluded (security & home hygiene):** `.env`, `api-key*`, `api_key*`, `*.pem`, `*.key`, `id_rsa*`, `*credential*`, `secret*`, `token*`, shell histories (`.bash_history`, `.zsh_history`), OS/toolchain dot-dirs (`.ssh/`, `.npm/`, `.local/`, `.nvm/`, `.cargo/`, `.cache/`), `node_modules/`, `__pycache__/`, `.venv/`, `.git/`, `.next/`, `dist/`, lockfiles, and previous backup archives.
 
 ---
 

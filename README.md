@@ -1,6 +1,6 @@
 # Muse Backup Kit (`muse-backup-kit`)
 
-一个符合开放 **Agent Skills (`SKILL.md`)** 规范、面向 **Meta Muse Secure VM 真实结构** 的安全备份、状态盘点与恢复工具包（`v1.1.0`）。
+一个符合开放 **Agent Skills (`SKILL.md`)** 规范、面向 **Meta Muse Secure VM 真实双层结构** 的安全备份、状态盘点与恢复工具包（`v1.2.0`）。
 
 Meta Muse 官方的账号数据导出通常只包含对话日志与上传文件，**不包含** VM 里的 `SOUL.md`、`MEMORY.md`、`custom-skills/` 和 `cron.d/`；而直接全目录打包又容易把派生记忆索引、Spaces 的 `app.db` 甚至 `api-key` 文件混进备份包。`muse-backup-kit` 采用 **核心包默认 + 可选区按需加收 + 默认 dry-run 批准闸门 + 运行时状态盘点层** 来解决这些问题。
 
@@ -8,16 +8,18 @@ Meta Muse 官方的账号数据导出通常只包含对话日志与上传文件�
 
 ## 核心特性
 
-* **原生适配 Meta Muse 真实目录结构**：
+* **原生适配 Meta Muse 真实双层路径（同时兼容单层布局）**：
+  * 自动识别 `/home/hatch/`（Layer 1：`SOUL.md`、`MEMORY.md`、`memory/`）+ `/home/hatch/workspace/`（Layer 2：`workspace/custom-skills/`、`workspace/custom-connectors/`、`workspace/cron.d/`、`workspace/ts-spaces/`、`workspace/memory/`）双层结构并原样保留相对路径；即使传入 `--workspace /home/hatch/workspace` 也会自动收敛到父目录 `/home/hatch`，避免漏掉第一层人格与记忆，恢复时同样自动防止 `workspace/workspace/` 误嵌套。
   * **核心包（`--profile core`，默认）**：
     * `core_identity`：`SOUL.md`、`IDENTITY.md`、`USER.md`、`AGENTS.md`、`TOOLS.md`、`HEARTBEAT.md`、`BOOTSTRAP.md` 等
-    * `memory`：`MEMORY.md` 与 `memory/`、`journal/`、`notes/` 下的人工/整理记忆（自动剥离派生索引、向量缓存与 `.db`/`.sqlite`）
-    * `skills`：`custom-skills/`、`skills/`、`.agents/skills/`、`.muse/skills/`
-    * `automations`：`cron.d/`、`routines/`、`automations/`、`cron/`、`schedules/`、`workflows/`、`hooks/`
+    * `memory`：`MEMORY.md` 与 `memory/`、`workspace/memory/`、`journal/`、`notes/` 下的人工/整理记忆（自动剥离派生索引、向量缓存与 `.db`/`.sqlite`）
+    * `skills`：`custom-skills/`、`workspace/custom-skills/`、`skills/`、`.agents/skills/`、`.muse/skills/`
+    * `connectors`：`custom-connectors/`、`workspace/custom-connectors/`、`connectors/`
+    * `automations`：`cron.d/`、`workspace/cron.d/`、`routines/`、`automations/`、`cron/`、`schedules/`、`workflows/`、`hooks/`
     * `configs`：非敏感配置文件与规则
   * **可选区（默认不收，按需 `--include` 或切换 `--profile`）**：
-    * `derived_memory`：派生记忆、索引、向量缓存（`memory/derived/`、`memory/index/`、`*.faiss`、`memory.db`）
-    * `spaces_code`：`ts-spaces/`、`spaces/` 应用源码（自动排除 `node_modules`/构建产物与数据库）
+    * `derived_memory`：派生记忆、索引、向量缓存（`memory/derived/`、`workspace/memory/derived/`、`memory/index/`、`*.faiss`、`memory.db`）
+    * `spaces_code`：`ts-spaces/`、`workspace/ts-spaces/`、`spaces/` 应用源码（自动排除 `node_modules`/构建产物与数据库）
     * `spaces_data`：Spaces 运行时数据与数据库（`app.db`、`*.sqlite*`、`ts-spaces/*/data/`）
     * `workspace_files`：其他普通工作区文件
 * **默认 `dry-run` 批准闸门**：直接运行 `backup_muse.py` 只会盘点并输出完整计划（含被跳过的可选区、排除的凭据、内联密钥扫描结果、Spaces/cron 状态），**绝不写盘**；确认无误后显式加 `--execute` 才真正生成快照。

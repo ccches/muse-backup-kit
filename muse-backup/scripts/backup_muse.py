@@ -34,13 +34,14 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from discover_muse import (  # noqa: E402
     BACKUP_PROFILES,
+    detect_layout,
     find_workspace,
     resolve_categories,
     scan_workspace,
 )
 from inventory_runtime import build_state_inventory  # noqa: E402
 
-SCHEMA_VERSION = "1.1.0"
+SCHEMA_VERSION = "1.2.0"
 
 # Ordered secret detection rules: (rule_name, regex, group_index_to_redact_or_0_for_full_match)
 SECRET_PATTERNS: List[Tuple[str, re.Pattern[str], int]] = [
@@ -160,7 +161,7 @@ def build_restore_note(manifest: Dict[str, object], state_inventory: Dict[str, o
         "# Muse Backup Snapshot",
         "",
         f"- **Created (UTC):** `{created}`",
-        f"- **Source Workspace:** `{ws}`",
+        f"- **Source Root:** `{ws}` (`{manifest.get('layout', {}).get('type', 'unknown')}`)",
         f"- **Backup Profile:** `{manifest['profile']}` ({', '.join(manifest['selected_categories'])})",
         f"- **Files Backed Up:** {stats['total_files']} ({stats['total_bytes']} bytes)",
         f"- **Secret Mode:** `{sec['secret_mode']}`",
@@ -184,6 +185,8 @@ def build_restore_note(manifest: Dict[str, object], state_inventory: Dict[str, o
     for sp in state_inventory["spaces"]:
         db_str = f", DBs: {', '.join(d['rel_path'] for d in sp['databases'])}" if sp["databases"] else ""
         lines.append(f"  - `{sp['root_dir']}` ({sp['code_files']} code files{db_str})")
+
+    lines.append(f"- **Custom Connectors:** {len(state_inventory.get('custom_connectors', []))}")
 
     cron = state_inventory["cron_and_routines"]
     lines.append(
@@ -312,8 +315,10 @@ def run_backup(
     dir_name: Optional[str] = None,
     execute: bool = False,
     probe_runtime: bool = True,
+    layout: Optional[Dict[str, object]] = None,
 ) -> Tuple[int, Dict[str, object]]:
     cats = list(selected_categories) if selected_categories is not None else resolve_categories(profile=profile)
+    resolved_layout = layout or detect_layout(workspace)
 
     # Prevent recursively backing up output_dir if it sits inside workspace
     included, excluded = scan_workspace(
@@ -384,6 +389,7 @@ def run_backup(
         "created_at_utc": now_utc.isoformat(),
         "snapshot_id": f"muse-backup-{stamp}",
         "source_workspace": str(workspace),
+        "layout": resolved_layout,
         "profile": profile,
         "selected_categories": cats,
         "state_inventory_sha256": sha256_bytes(state_bytes),
@@ -450,6 +456,7 @@ def run_backup(
         "executed": execute,
         "snapshot_id": manifest["snapshot_id"],
         "workspace": str(workspace),
+        "layout": resolved_layout,
         "profile": profile,
         "selected_categories": cats,
         "artifacts": artifacts,
@@ -462,6 +469,7 @@ def run_backup(
                 for sp in state_inventory["spaces"]
                 for db in sp["databases"]
             ],
+            "custom_connectors": len(state_inventory.get("custom_connectors", [])),
             "workspace_cron_files": len(state_inventory["cron_and_routines"]["workspace_files"]),
             "system_crontab_status": state_inventory["cron_and_routines"]["system_crontab"]["status"],
             "listening_servers": len(state_inventory["running_servers"]["listening_ports"]),
@@ -478,7 +486,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "Runs in DRY-RUN preview mode by default; pass --execute to write files."
         )
     )
-    parser.add_argument("--workspace", help="Path to Muse workspace (auto-discovered if omitted).")
+    parser.add_argument("--workspace", help="Path to Muse root or workspace/ subdir (auto-discovered if omitted).")
+    parser.add_argument(
+        "--strict-root",
+        action="store_true",
+        help="Disable automatic promotion from <root>/workspace to <root>.",
+    )
     parser.add_argument("--output", help="Output directory for backup artifacts (default: ./muse-backups).")
     parser.add_argument(
         "--profile",
@@ -528,7 +541,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         cfg = load_config(args.config)
         ws_arg = args.workspace or (cfg.get("workspace") or None)
-        workspace, _, _ = find_workspace(str(ws_arg) if ws_arg else None)
+        workspace, _, _, layout = find_workspace(
+            str(ws_arg) if ws_arg else None, strict_root=args.strict_root
+        )
 
         profile = args.profile or str(cfg.get("profile") or "core")
         opt_in_list = (
@@ -586,6 +601,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dir_name=args.dir_name,
         execute=execute,
         probe_runtime=not args.skip_runtime_probes,
+        layout=layout,
     )
 
     if args.json:
@@ -599,7 +615,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             mode_label = "BACKUP COMPLETE" if execute else "DRY RUN (NO FILES WRITTEN)"
             print(f"[{mode_label}] {result['snapshot_id']}")
-            print(f"Source Workspace : {result['workspace']}")
+            lay = result.get("layout", {})
+            print(f"Source Root      : {result['workspace']}  [layout={lay.get('type', 'unknown')}]")
+            if lay.get("promoted_from"):
+                print(f"Auto-Promoted    : from {lay['promoted_from']} -> parent root (captures Layer 1 + workspace/)")
             print(f"Profile          : {result['profile']} ({', '.join(result['selected_categories'])})")
             summary = result["summary"]
             print(f"Files Included   : {summary['total_files']} ({summary['total_bytes']} bytes)")
