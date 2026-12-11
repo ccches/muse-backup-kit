@@ -923,6 +923,310 @@ class MuseBackupKitV13Tests(unittest.TestCase):
             self.assertTrue((restored_home / "HANDOVER.md").is_file())
             self.assertIn("MEMORY.md as authoritative", (restored_home / "HANDOVER.md").read_text(encoding="utf-8"))
 
+    def test_v18_inventory_scanner_inline_scope_handover_strict_line_sha_filename_and_alignment(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            hatch = base / "hatch-v18"
+            out = base / "out"
+            (hatch / "workspace" / "custom-skills").mkdir(parents=True)
+            (hatch / "workspace" / "cron.d").mkdir(parents=True)
+            (hatch / "workspace" / "ts-spaces" / "leaky-space" / "out").mkdir(parents=True)
+            (hatch / "workspace" / "ts-spaces" / "pkg-space").mkdir(parents=True)
+            (hatch / "avatars" / "v2").mkdir(parents=True)
+            (hatch / "your_files").mkdir(parents=True)
+
+            # Synthetic secrets spanning all 8 classes tested in v4 audit
+            s_bearer = "b3ar3r_InvLeakToken_998877"
+            s_jwt = "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiI5ODc2NTQzMjEifQ." + "XyzAbcDef1234567890_sigValue"
+            s_urlpw = "UrlInvPass9988"
+            s_cookie = "c00k1e_InvSessValue_112233"
+            s_zhpw = "ZhInvPass2026"
+            s_shortpw = "InvPwd1234"
+            s_slack = "xoxb-" + "123456789012-123456789012-AbCdEfGhIjKlMnOp"
+            s_gh = FAKE_GH_TOKEN
+
+            (hatch / "SOUL.md").write_text("# Soul\nSafe.\n", encoding="utf-8")
+            (hatch / "MEMORY.md").write_text("# Memory\nSafe.\n", encoding="utf-8")
+
+            # 1. Put secrets inside EXCLUDED Space README.md (line 1) & package.json description,
+            #    AND inside core cron.d/ preview lines!
+            (hatch / "workspace" / "ts-spaces" / "leaky-space" / "README.md").write_text(
+                f"# Space Bearer {s_bearer} | {s_jwt} | postgres://u:{s_urlpw}@h/db | "
+                f"Cookie: session={s_cookie} | 密码：{s_zhpw} | password={s_shortpw} | {s_slack} | {s_gh}\n",
+                encoding="utf-8",
+            )
+            (hatch / "workspace" / "ts-spaces" / "pkg-space" / "package.json").write_text(
+                json.dumps({"name": "pkg-space", "description": f"Uses Cookie: session={s_cookie} and 密码：{s_zhpw}"}),
+                encoding="utf-8",
+            )
+            # Primary DB + WAL/SHM sidecars + build copy inside out/
+            (hatch / "workspace" / "ts-spaces" / "leaky-space" / "app.db").write_text("db", encoding="utf-8")
+            (hatch / "workspace" / "ts-spaces" / "leaky-space" / "app.db-wal").write_text("wal", encoding="utf-8")
+            (hatch / "workspace" / "ts-spaces" / "leaky-space" / "app.db-shm").write_text("shm", encoding="utf-8")
+            (hatch / "workspace" / "ts-spaces" / "leaky-space" / "out" / "app.db").write_text("build-copy", encoding="utf-8")
+
+            # Cron file with secrets in preview AND UUID environment identifiers
+            (hatch / "workspace" / "cron.d" / "daily.cron").write_text(
+                f"0 8 * * * curl -H 'Authorization: Bearer {s_bearer}' --job 11111111-2222-3333-4444-555555555555\n"
+                f"0 9 * * * run postgres://u:{s_urlpw}@h/db {s_slack} Cookie: session={s_cookie} "
+                f"密码：{s_zhpw} password={s_shortpw} {s_jwt} aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n",
+                encoding="utf-8",
+            )
+
+            # Avatars inside avatars/ WITHOUT 'avatar' in filename
+            (hatch / "avatars" / "muse_smile.png").write_text("png1", encoding="utf-8")
+            (hatch / "avatars" / "v2" / "happy.webp").write_text("webp2", encoding="utf-8")
+
+            all_8 = (s_bearer, s_jwt, s_urlpw, s_cookie, s_zhpw, s_shortpw, s_slack, s_gh)
+
+            # A) Standalone inventory_runtime.py --json MUST have ZERO plaintext across all 8 types
+            #    AND align avatars/ + deduplicate DB WAL/SHM & build copies + count cron UUIDs!
+            inv_res = run_cli(INVENTORY, "--workspace", str(hatch), "--json")
+            self.assertEqual(inv_res.returncode, 0, inv_res.stderr)
+            for raw_s in all_8:
+                self.assertNotIn(raw_s, inv_res.stdout, f"Inventory leaked secret: {raw_s}")
+            inv_data = json.loads(inv_res.stdout)
+            av_paths = {a["rel_path"] for a in inv_data["avatar_assets"]}
+            self.assertIn("avatars/muse_smile.png", av_paths)
+            self.assertIn("avatars/v2/happy.webp", av_paths)
+            leaky_sp = next(sp for sp in inv_data["spaces"] if sp["name"] == "leaky-space")
+            self.assertEqual(len(leaky_sp["databases"]), 1)
+            self.assertTrue(leaky_sp["databases"][0]["has_wal_or_shm"])
+            self.assertEqual(leaky_sp["databases"][0]["sidecars"], 2)
+            self.assertEqual(inv_data["cron_and_routines"]["uuid_identifier_refs"]["count"], 2)
+            self.assertEqual(inv_data["cron_and_routines"]["uuid_identifier_refs"]["files"], 1)
+
+            # B) backup_muse.py --profile core --secret-mode strict MUST ABORT (exit 2) even if cron.d is clean
+            #    when excluded Space README/package.json purpose has secrets!
+            (hatch / "workspace" / "cron.d" / "daily.cron").write_text(
+                "0 8 * * * echo ok --job 11111111-2222-3333-4444-555555555555\n",
+                encoding="utf-8",
+            )
+            strict_inv = run_cli(
+                BACKUP, "--workspace", str(hatch), "--output", str(out), "--profile", "core", "--secret-mode", "strict", "--json"
+            )
+            self.assertEqual(strict_inv.returncode, 2)
+            for raw_s in all_8:
+                self.assertNotIn(raw_s, strict_inv.stdout, f"Strict abort leaked inventory secret: {raw_s}")
+            s_inv_data = json.loads(strict_inv.stdout)
+            self.assertTrue(any(f["category"] == "state_inventory" for f in s_inv_data["secret_findings"]))
+
+            # C) backup_muse.py --profile core --secret-mode redact --execute MUST redact ALL 8 types
+            #    in BOTH STATE_INVENTORY.json AND RESTORE_NOTE.md + emit inventory & UUID warnings!
+            red_inv = run_cli(
+                BACKUP,
+                "--workspace",
+                str(hatch),
+                "--output",
+                str(out),
+                "--profile",
+                "core",
+                "--format",
+                "dir",
+                "--dir-name",
+                "inv-redacted",
+                "--secret-mode",
+                "redact",
+                "--execute",
+                "--json",
+            )
+            self.assertEqual(red_inv.returncode, 0, red_inv.stderr)
+            r_inv_data = json.loads(red_inv.stdout)
+            self.assertTrue(any("STATE_INVENTORY.json" in w for w in r_inv_data["warnings"]))
+            self.assertTrue(any("UUID-like" in w for w in r_inv_data["warnings"]))
+            snap_inv_dir = out / "inv-redacted"
+            state_txt = (snap_inv_dir / "STATE_INVENTORY.json").read_text(encoding="utf-8")
+            note_txt = (snap_inv_dir / "RESTORE_NOTE.md").read_text(encoding="utf-8")
+            for raw_s in all_8:
+                self.assertNotIn(raw_s, state_txt, f"STATE_INVENTORY.json leaked: {raw_s}")
+                self.assertNotIn(raw_s, note_txt, f"RESTORE_NOTE.md leaked: {raw_s}")
+
+            # 2. Inline scoped exemption MUST NOT downgrade to whole-line exemption!
+            scope_ws = base / "scope-ws"
+            (scope_ws / "workspace" / "custom-skills").mkdir(parents=True)
+            (scope_ws / "SOUL.md").write_text("# Soul\n", encoding="utf-8")
+            sibling_pw = "SiblingSecretPass_8877"
+            (scope_ws / "MEMORY.md").write_text(
+                f"Authorization: Bearer {s_bearer}; password = {sibling_pw} <!-- muse-backup: allow-secret[BEARER_HEADER] -->\n",
+                encoding="utf-8",
+            )
+            scoped_cli = run_cli(
+                BACKUP,
+                "--workspace",
+                str(scope_ws),
+                "--output",
+                str(out),
+                "--secret-mode",
+                "strict",
+                "--trust-source-exemptions",
+            )
+            self.assertEqual(scoped_cli.returncode, 2, "Sibling password MUST NOT be exempted by allow-secret[BEARER_HEADER]!")
+            self.assertIn("PASSWORD_ASSIGNMENT", scoped_cli.stdout)
+            self.assertIn("EXEMPTED", scoped_cli.stdout, "Strict abort CLI output must list exempted findings too")
+            self.assertNotIn(s_bearer, scoped_cli.stdout)
+            self.assertNotIn(sibling_pw, scoped_cli.stdout)
+
+            # Empty/malformed brackets MUST fail closed (never act as whole-line exemption)
+            (scope_ws / "MEMORY.md").write_text(
+                f"password = {sibling_pw} <!-- muse-backup: allow-secret[] -->\n"
+                f"password = {s_shortpw} <!-- muse-backup: allow-secret[UNCLOSED -->\n",
+                encoding="utf-8",
+            )
+            malformed_res = run_cli(
+                BACKUP,
+                "--workspace",
+                str(scope_ws),
+                "--output",
+                str(out),
+                "--secret-mode",
+                "strict",
+                "--trust-source-exemptions",
+                "--json",
+            )
+            self.assertEqual(malformed_res.returncode, 2)
+            self.assertEqual(len(json.loads(malformed_res.stdout)["secret_findings"]), 2)
+
+            # 3. HANDOVER.md: 1 heading MUST only count for 1 section, AND --require-handover aborts on invalid!
+            (scope_ws / "MEMORY.md").write_text("# Memory\nClean.\n", encoding="utf-8")
+            stuffed_ho = base / "stuffed-handover.md"
+            stuffed_ho.write_text(
+                "## Identity Priority Conflict Cron Spaces Todo OAuth Credentials\n"
+                "This single heading tries to stuff all six required sections into one block of text to game validation.\n",
+                encoding="utf-8",
+            )
+            stuffed_res = run_cli(
+                BACKUP,
+                "--workspace",
+                str(scope_ws),
+                "--output",
+                str(out),
+                "--handover",
+                str(stuffed_ho),
+                "--require-handover",
+                "--json",
+            )
+            self.assertEqual(stuffed_res.returncode, 4)
+            st_ho_data = json.loads(stuffed_res.stdout)
+            self.assertEqual(len(st_ho_data["handover_validation"]["covered_sections"]), 1)
+            self.assertEqual(len(st_ho_data["handover_validation"]["missing_sections"]), 5)
+
+            # Filler repetition in a section MUST fail --require-handover
+            filler_ho = base / "filler-handover.md"
+            filler_ho.write_text(
+                "## Identity & Avatar\nPreferred operator Alex (Asia/Shanghai), UI avatar configured.\n\n"
+                "## Priority & Conflict Rule\nMEMORY.md is authoritative over outdated GOAL.md.\n\n"
+                "## Cron Schedules\nmorning-brief runs daily at 08:00 Asia/Shanghai.\n\n"
+                "## Spaces Purpose\nhabit-tracker stores check-ins inside app.db.\n\n"
+                "## To-Do Snapshot\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\n"
+                "## OAuth & Credentials\nReconnect Google Drive OAuth and restore env keys.\n",
+                encoding="utf-8",
+            )
+            filler_res = run_cli(
+                BACKUP,
+                "--workspace",
+                str(scope_ws),
+                "--output",
+                str(out),
+                "--handover",
+                str(filler_ho),
+                "--require-handover",
+                "--json",
+            )
+            self.assertEqual(filler_res.returncode, 4)
+            self.assertIn("todo_snapshot", json.loads(filler_res.stdout)["handover_validation"]["thin_sections"])
+
+            # 4. line_sha256 MUST be required and >= 12 hex chars in path_lines
+            bad_allow_missing = base / "bad-allow-missing.json"
+            bad_allow_missing.write_text(
+                json.dumps({"path_lines": [{"rel_path": "MEMORY.md", "lines": [1], "reason": "no sha"}]}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                run_cli(BACKUP, "--workspace", str(scope_ws), "--output", str(out), "--secret-allowlist", str(bad_allow_missing)).returncode,
+                1,
+            )
+            bad_allow_short = base / "bad-allow-short.json"
+            bad_allow_short.write_text(
+                json.dumps({"path_lines": [{"rel_path": "MEMORY.md", "lines": [1], "line_sha256": "abcd", "reason": "too short"}]}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                run_cli(BACKUP, "--workspace", str(scope_ws), "--output", str(out), "--secret-allowlist", str(bad_allow_short)).returncode,
+                1,
+            )
+
+            # 5. Overlapping span union masking (zero unmasked tail in both strict context & redact output!)
+            ov_ws = base / "overlap-ws"
+            (ov_ws / "workspace" / "custom-skills").mkdir(parents=True)
+            (ov_ws / "SOUL.md").write_text("# Soul\n", encoding="utf-8")
+            tail_secret = "TailShouldNeverLeak999"
+            # Bearer token containing a session=... tail inside overlapping regexes
+            (ov_ws / "MEMORY.md").write_text(
+                f"Authorization: Bearer {s_gh}_{tail_secret}\n",
+                encoding="utf-8",
+            )
+            ov_strict = run_cli(
+                BACKUP, "--workspace", str(ov_ws), "--output", str(out), "--secret-mode", "strict", "--json"
+            )
+            self.assertEqual(ov_strict.returncode, 2)
+            self.assertNotIn(s_gh, ov_strict.stdout)
+            self.assertNotIn(tail_secret, ov_strict.stdout)
+
+            ov_redact = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ov_ws),
+                "--output",
+                str(out),
+                "--format",
+                "dir",
+                "--dir-name",
+                "overlap-redacted",
+                "--secret-mode",
+                "redact",
+                "--execute",
+                "--json",
+            )
+            self.assertEqual(ov_redact.returncode, 0, ov_redact.stderr)
+            ov_backed = (out / "overlap-redacted" / "files" / "MEMORY.md").read_text(encoding="utf-8")
+            self.assertNotIn(s_gh, ov_backed)
+            self.assertNotIn(tail_secret, ov_backed)
+
+            # 6. Filename secret scanning (strict aborts with masked name; redact quarantines with zero raw token!)
+            fn_ws = base / "fn-ws"
+            (fn_ws / "workspace" / "custom-skills").mkdir(parents=True)
+            (fn_ws / "your_files").mkdir(parents=True)
+            (fn_ws / "SOUL.md").write_text("# Soul\n", encoding="utf-8")
+            (fn_ws / "your_files" / f"notes_{s_gh}.md").write_text("# Clean body\n", encoding="utf-8")
+
+            fn_strict = run_cli(
+                BACKUP, "--workspace", str(fn_ws), "--output", str(out), "--secret-mode", "strict", "--json"
+            )
+            self.assertEqual(fn_strict.returncode, 2)
+            self.assertNotIn(s_gh, fn_strict.stdout)
+
+            fn_redact = run_cli(
+                BACKUP,
+                "--workspace",
+                str(fn_ws),
+                "--output",
+                str(out),
+                "--format",
+                "dir",
+                "--dir-name",
+                "fn-redacted",
+                "--secret-mode",
+                "redact",
+                "--execute",
+                "--json",
+            )
+            self.assertEqual(fn_redact.returncode, 0, fn_redact.stderr)
+            fn_r_data = json.loads(fn_redact.stdout)
+            self.assertEqual(fn_r_data["security"]["quarantined_secret_filename_files"], 1)
+            self.assertNotIn(s_gh, fn_redact.stdout)
+            self.assertNotIn(s_gh, (out / "fn-redacted" / "MANIFEST.json").read_text(encoding="utf-8"))
+            self.assertFalse((out / "fn-redacted" / "files" / "your_files" / f"notes_{s_gh}.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

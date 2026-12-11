@@ -183,6 +183,8 @@ def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
     if extra_files:
         errors.append(f"Unexpected unlisted files in backup payload: {', '.join(extra_files[:5])}")
 
+    verified_extras: List[str] = []
+
     expected_state_sha = manifest.get("state_inventory_sha256")
     if expected_state_sha:
         state_bytes = reader.read_state_inventory_bytes()
@@ -190,6 +192,8 @@ def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
             errors.append("Missing STATE_INVENTORY.json referenced by manifest.")
         elif sha256_bytes(state_bytes) != str(expected_state_sha):
             errors.append("Checksum mismatch for STATE_INVENTORY.json.")
+        else:
+            verified_extras.append("STATE_INVENTORY.json")
 
     expected_restore_sha = manifest.get("bundled_restore_script_sha256")
     if expected_restore_sha:
@@ -198,6 +202,8 @@ def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
             errors.append("Missing tools/restore_muse.py referenced by manifest.")
         elif sha256_bytes(rs_bytes) != str(expected_restore_sha):
             errors.append("Checksum mismatch for tools/restore_muse.py.")
+        else:
+            verified_extras.append("tools/restore_muse.py")
 
     expected_handover_sha = manifest.get("handover_sha256")
     if expected_handover_sha:
@@ -206,6 +212,8 @@ def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
             errors.append("Missing HANDOVER.md referenced by manifest.")
         elif sha256_bytes(ho_bytes) != str(expected_handover_sha):
             errors.append("Checksum mismatch for HANDOVER.md.")
+        else:
+            verified_extras.append("HANDOVER.md")
 
     report = {
         "valid": len(errors) == 0,
@@ -216,6 +224,7 @@ def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
         "has_handover": reader.read_entry_bytes("HANDOVER.md") is not None,
         "verified_files": verified_count,
         "expected_files": len(entries),
+        "verified_extras": verified_extras,
         "errors": errors,
     }
     return len(errors) == 0, report
@@ -380,11 +389,16 @@ def drill_restore(backup_path: Path, categories: Optional[Sequence[str]] = None)
             return code, {"status": "drill_failed", "details": res}
 
         restored_files = res.get("create", [])
+        handover_restored = res.get("handover_restore_action") == "create"
+        payload_restored = len(restored_files) - (1 if handover_restored else 0)
         return 0, {
             "status": "drill_passed",
             "snapshot_id": res.get("snapshot_id"),
             "verified_files": res["verification"]["verified_files"],
+            "verified_extras": res["verification"].get("verified_extras", []),
             "restored_to_empty_dir": len(restored_files),
+            "restored_payload_files": payload_restored,
+            "restored_handover": handover_restored,
             "sample_restored_files": restored_files[:10],
             "temp_dir_cleaned": True,
         }
@@ -448,7 +462,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 status = "VALID" if ok else "INVALID"
                 print(f"[VERIFY: {status}] {report.get('snapshot_id')}")
-                print(f"Verified Files : {report['verified_files']} / {report['expected_files']}")
+                extras_list = report.get("verified_extras") or []
+                extras_str = (
+                    f" (+{len(extras_list)} verified extras: {', '.join(extras_list)})"
+                    if extras_list
+                    else ""
+                )
+                print(
+                    f"Verified Files : {report['verified_files']} / {report['expected_files']} payload files{extras_str}"
+                )
                 for err in report["errors"]:
                     print(f"  ERROR: {err}")
             return 0 if ok else 2
@@ -461,9 +483,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 if code == 0:
                     print(f"[RESTORE DRILL: PASSED] {report.get('snapshot_id')}")
+                    ho_note = " + HANDOVER.md" if report.get("restored_handover") else ""
                     print(
                         f"Verified & Restored to Empty Dir : {report['restored_to_empty_dir']} files "
-                        "(post-write SHA-256 checked, temp dir cleaned)"
+                        f"({report['restored_payload_files']} payload{ho_note}; post-write SHA-256 checked, temp dir cleaned)"
                     )
                 else:
                     print("[RESTORE DRILL: FAILED]")
@@ -508,9 +531,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"Target Promoted : {result['target_promoted_from']} -> {result['target']} "
                     "(prevented workspace/workspace/ nesting for dual-layer backup)"
                 )
+            ho_act = result.get("handover_restore_action")
+            ho_suffix = f", handover={ho_act}" if ho_act else ""
             print(
                 f"Summary : create={c['create']}, overwrite={c['overwrite']}, "
-                f"unchanged={c['unchanged']}, filtered_out={c['filtered_out']}"
+                f"unchanged={c['unchanged']}, filtered_out={c['filtered_out']}{ho_suffix}"
             )
             if result["safety_backup_dir"]:
                 print(f"Safety Backup : {result['safety_backup_dir']}")
