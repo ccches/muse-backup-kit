@@ -30,7 +30,7 @@ Determine whether the user wants to **Backup**, **Inventory**, **Verify**, or **
 - **Backup** ("备份我的 Muse", "backup muse", "export soul and memory"): Follow [Backup Workflow](#backup-workflow).
 - **Runtime Inventory only** ("盘点我的 Spaces / cron / 运行状态"): Run `python3 scripts/inventory_runtime.py`.
 - **Verify** ("校验备份", "check backup integrity"): Run `python3 scripts/restore_muse.py --backup <path> --verify-only`.
-- **Restore / Migrate** ("恢复 Muse", "migrate to new Muse", "restore backup"): Follow [Restore Workflow](#restore-workflow) and [references/restore-guide.md](./references/restore-guide.md).
+- **Restore / Migrate** ("恢复 Muse", "migrate to new Muse", "restore backup"): Follow [Restore Workflow](#restore-workflow), [references/restore-guide.md](./references/restore-guide.md), and [references/runtime-handover.md](./references/runtime-handover.md) (for managed Spaces, cron schedules, and servers).
 
 ---
 
@@ -148,7 +148,7 @@ Read [references/restore-guide.md](./references/restore-guide.md) before restori
    python3 scripts/restore_muse.py --backup "<backup-path>" --target "<target-workspace>" --execute
    ```
    Use `--categories core_identity,memory,goals` for selective persona/memory/goals-only restore.
-5. **Review `STATE_INVENTORY.json`** with the user to handle out-of-band items (Muse UI avatar/voice, OAuth Connectors, excluded secrets, re-registering cron/loops, and restarting Space servers).
+5. **Review `STATE_INVENTORY.json` & [references/runtime-handover.md](./references/runtime-handover.md)** with the user to handle out-of-band items (Muse UI avatar/voice, OAuth Connectors, excluded secrets, `app.db` handover, re-registering cron/loops without duplicate firing, and restarting Space servers).
 
 ---
 

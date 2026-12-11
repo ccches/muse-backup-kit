@@ -48,7 +48,8 @@ muse-backup-kit/
     ├── SKILL.md                       # Skill 主指令（核心包 + 批准闸门 + 多目标交互）
     ├── references/
     │   ├── destinations.md            # 多备份目标手册（压缩包 / GitHub 私有库 / 云盘 / 定时备份）
-    │   └── restore-guide.md           # 校验、恢复与带外状态迁移指南
+    │   ├── restore-guide.md           # 校验、恢复与带外状态迁移指南
+    │   └── runtime-handover.md        # 托管 Spaces / app.db / cron 计划 / 后台服务器交接手册
     ├── assets/
     │   └── backup-config.example.json # 可选的持久化偏好配置模板
     └── scripts/
