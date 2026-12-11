@@ -41,10 +41,20 @@ SECRET_PATTERNS: List[Tuple[str, re.Pattern[str], int]] = [
     ("ANTHROPIC_KEY", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"), 0),
     ("OPENAI_OR_STRIPE_KEY", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"), 0),
     ("OPENAI_KEY", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}\b"), 0),
-    ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), 0),
+    ("AWS_ACCESS_KEY", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), 0),
+    (
+        "AWS_SECRET_ACCESS_KEY",
+        re.compile(
+            r"""(?i)\b(?:[a-z0-9]+[_-])?(?:secret[_-]?access[_-]?key|access[_-]?key[_-]?secret)\b["']?\s*[:=]\s*["']?([A-Za-z0-9/+=_-]{16,128})["']?"""
+        ),
+        1,
+    ),
     ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), 0),
     ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"), 0),
     ("META_ACCESS_TOKEN", re.compile(r"\bEAA[A-Za-z0-9]{30,}\b"), 0),
+    ("NPM_TOKEN", re.compile(r"\bnpm_[A-Za-z0-9]{30,}\b"), 0),
+    ("PYPI_TOKEN", re.compile(r"\bpypi-AgEI[A-Za-z0-9_-]{30,}\b"), 0),
+    ("SENDGRID_KEY", re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"), 0),
     (
         "JWT_TOKEN",
         re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
@@ -82,18 +92,20 @@ SECRET_PATTERNS: List[Tuple[str, re.Pattern[str], int]] = [
     (
         "TOKEN_OR_SECRET_ASSIGNMENT",
         re.compile(
-            r"""(?i)\b(?:api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|client[_-]?secret|bearer[_-]?token|auth[_-]?token|session[_-]?token|secret[_-]?key|private[_-]?token|signing[_-]?key|encryption[_-]?key|master[_-]?key|webhook[_-]?secret|token|secret)\b\s*[:=]\s*["']?([A-Za-z0-9_\-./+=]{10,})["']?"""
+            r"""(?i)\b(?:[a-z0-9]+[_-]){0,4}(?:secret[_-]?access[_-]?key|access[_-]?key[_-]?secret|api[_-]?key|api[_-]?secret|access[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|service[_-]?account[_-]?key|auth[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|security[_-]?token|bearer[_-]?token|auth[_-]?token|bot[_-]?token|api[_-]?token|id[_-]?token|private[_-]?token|client[_-]?secret|app[_-]?secret|consumer[_-]?secret|webhook[_-]?secret|signing[_-]?secret|encryption[_-]?secret|token|secret)\b["']?\s*[:=]\s*["']?([A-Za-z0-9_\-./+=]{10,})["']?"""
         ),
         1,
     ),
     (
         "PASSWORD_ASSIGNMENT",
-        re.compile(r"""(?i)\b(?:db[_-]?)?(?:password|passwd|pwd)\b\s*[:=]\s*["']?([^\s"'`,;]{8,128})["']?"""),
+        re.compile(
+            r"""(?i)\b(?:[a-z0-9]+[_-]){0,4}(?:password|passwd|pwd|passphrase)\b["']?\s*[:=]\s*["']?([^\s"'`,;]{8,128})["']?"""
+        ),
         1,
     ),
     (
         "CHINESE_SECRET",
-        re.compile(r"""(?:密码|口令|密钥|秘钥|令牌|私钥|授权码)\s*[:：=]\s*["'「『]?([^\s"'」』,，;；]{6,128})["'」』]?"""),
+        re.compile(r"""(?:密码|口令|密钥|秘钥|令牌|私钥|授权码)["'」』]?\s*[:：=]\s*["'「『]?([^\s"'」』,，;；]{6,128})["'」』]?"""),
         1,
     ),
 ]
@@ -106,10 +118,19 @@ BINARY_SECRET_PATTERNS: List[Tuple[str, re.Pattern[bytes]]] = [
     ("BINARY_ANTHROPIC_KEY", re.compile(rb"sk-ant-[A-Za-z0-9_-]{20,}")),
     ("BINARY_OPENAI_OR_STRIPE_KEY", re.compile(rb"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}")),
     ("BINARY_OPENAI_KEY", re.compile(rb"sk-(?:proj-)?[A-Za-z0-9_-]{24,}")),
-    ("BINARY_AWS_ACCESS_KEY", re.compile(rb"AKIA[0-9A-Z]{16}")),
+    ("BINARY_AWS_ACCESS_KEY", re.compile(rb"(?:AKIA|ASIA)[0-9A-Z]{16}")),
+    (
+        "BINARY_AWS_SECRET_ACCESS_KEY",
+        re.compile(
+            rb"""(?i)(?:[a-z0-9]+[_-])?(?:secret[_-]?access[_-]?key|access[_-]?key[_-]?secret)["']?\s*[:=]\s*["']?[A-Za-z0-9/+=_-]{16,128}["']?"""
+        ),
+    ),
     ("BINARY_GOOGLE_API_KEY", re.compile(rb"AIza[0-9A-Za-z_-]{35}")),
     ("BINARY_SLACK_TOKEN", re.compile(rb"xox[baprs]-[0-9A-Za-z-]{10,}")),
     ("BINARY_META_ACCESS_TOKEN", re.compile(rb"EAA[A-Za-z0-9]{30,}")),
+    ("BINARY_NPM_TOKEN", re.compile(rb"npm_[A-Za-z0-9]{30,}")),
+    ("BINARY_PYPI_TOKEN", re.compile(rb"pypi-AgEI[A-Za-z0-9_-]{30,}")),
+    ("BINARY_SENDGRID_KEY", re.compile(rb"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}")),
     ("BINARY_JWT_TOKEN", re.compile(rb"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     ("BINARY_BEARER_TOKEN", re.compile(rb"(?i)Bearer\s+[A-Za-z0-9_\-./+=]{16,}")),
     (
@@ -125,7 +146,7 @@ BINARY_SECRET_PATTERNS: List[Tuple[str, re.Pattern[bytes]]] = [
     (
         "BINARY_TOKEN_OR_PASSWORD",
         re.compile(
-            rb"""(?i)(?:api[_-]?key|access[_-]?token|bearer[_-]?token|secret[_-]?key|token|password|passwd)\s*[:=]\s*["']?[A-Za-z0-9_\-./+=]{10,}["']?"""
+            rb"""(?i)(?:[a-z0-9]+[_-]){0,4}(?:api[_-]?key|api[_-]?secret|access[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|client[_-]?secret|webhook[_-]?secret|token|secret|password|passwd|passphrase)["']?\s*[:=]\s*["']?[A-Za-z0-9_\-./+=]{10,}["']?"""
         ),
     ),
 ]
@@ -175,10 +196,20 @@ NON_SECRET_LITERAL_WORDS = {
     "configuration",
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "bearer",
     "session",
+    "disabled",
+    "enabled",
+    "encrypted",
+    "configured",
+    "plaintext",
+    "inherited",
+    "default",
+    "automatic",
+    "interactive",
 }
 
 
@@ -653,10 +684,13 @@ def scan_path_secrets(
         ("ANTHROPIC_KEY", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
         ("OPENAI_OR_STRIPE_KEY", re.compile(r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}")),
         ("OPENAI_KEY", re.compile(r"sk-(?:proj-)?[A-Za-z0-9_-]{24,}")),
-        ("AWS_ACCESS_KEY", re.compile(r"AKIA[0-9A-Z]{16}")),
+        ("AWS_ACCESS_KEY", re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}")),
         ("GOOGLE_API_KEY", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
         ("SLACK_TOKEN", re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}")),
         ("META_ACCESS_TOKEN", re.compile(r"EAA[A-Za-z0-9]{30,}")),
+        ("NPM_TOKEN", re.compile(r"npm_[A-Za-z0-9]{30,}")),
+        ("PYPI_TOKEN", re.compile(r"pypi-AgEI[A-Za-z0-9_-]{30,}")),
+        ("SENDGRID_KEY", re.compile(r"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}")),
         ("JWT_TOKEN", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     ]
     base_prio = len(SECRET_PATTERNS)

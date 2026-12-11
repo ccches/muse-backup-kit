@@ -1227,6 +1227,235 @@ class MuseBackupKitV13Tests(unittest.TestCase):
             self.assertNotIn(s_gh, (out / "fn-redacted" / "MANIFEST.json").read_text(encoding="utf-8"))
             self.assertFalse((out / "fn-redacted" / "files" / "your_files" / f"notes_{s_gh}.md").exists())
 
+    def test_v19_aws_compound_labels_restore_note_hash_strict_verify_and_archived_cron_uuids(self) -> None:
+        import io
+        import tarfile
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "hatch-v19"
+            out = base / "out"
+            (ws / "workspace" / "custom-skills").mkdir(parents=True)
+            (ws / "workspace" / "cron.d" / "archive").mkdir(parents=True)
+            (ws / "workspace" / "cron.d" / "backups").mkdir(parents=True)
+            (ws / "memory" / "archive").mkdir(parents=True)
+            (ws / "your_files").mkdir(parents=True)
+
+            # Synthetic secrets testing aws_secret_access_key + compound full-name labels + JSON quotes
+            s_aws_sec = "wJalrXUtnFEMI/K7MDENG/bPxRfiCY9876543210"
+            s_aws_sts = "ASIA" + "IOSFODNN7ABCDEFG"
+            s_aliyun = "Al1yunSecr3tK3yValue998877"
+            s_oai_generic = "oai_generic_998877665544"
+            s_pg_pw = "PgSuperPass2026!"
+            s_cf_tok = "cf_tok_9988776655443322"
+            s_webhook = "whsec_9988776655443322"
+            s_json_aws = "JsonAwsSecr3tValue/998877665544"
+            s_json_pw = "JsonDbPass2026!"
+            s_npm = "npm_" + "AbCdEfGhIjKlMnOpQrStUvWxYz123456"
+
+            (ws / "SOUL.md").write_text("# Soul\nDirect.\n", encoding="utf-8")
+            (ws / "MEMORY.md").write_text(
+                "# Memory\n"
+                f"aws_secret_access_key = {s_aws_sec}\n"
+                f"aws_access_key_id = {s_aws_sts}\n"
+                f"aliyun_access_key_secret: {s_aliyun}\n"
+                f"OPENAI_API_KEY={s_oai_generic}\n"
+                f"POSTGRES_PASSWORD={s_pg_pw}\n"
+                f"CLOUDFLARE_API_TOKEN={s_cf_tok}\n"
+                f"STRIPE_WEBHOOK_SECRET={s_webhook}\n"
+                f'{{"aws_secret_access_key": "{s_json_aws}", "database_password": "{s_json_pw}"}}\n'
+                f"registry_auth = {s_npm}\n",
+                encoding="utf-8",
+            )
+            # Negative samples (MUST produce 0 false positives!)
+            (ws / "your_files" / "safe-config.json").write_text(
+                json.dumps(
+                    {
+                        "secret_mode": "redact",
+                        "password": "disabled",
+                        "max_tokens": "123456789012",
+                        "api_key_name": "OPENAI_API_KEY",
+                        "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockPublicKeyOnly",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            all_v19_secrets = (
+                s_aws_sec,
+                s_aws_sts,
+                s_aliyun,
+                s_oai_generic,
+                s_pg_pw,
+                s_cf_tok,
+                s_webhook,
+                s_json_aws,
+                s_json_pw,
+                s_npm,
+            )
+
+            # 1. Strict mode MUST catch ALL compound full-name secrets (including aws_secret_access_key & JSON quotes)
+            strict_res = run_cli(
+                BACKUP, "--workspace", str(ws), "--output", str(out), "--secret-mode", "strict", "--json"
+            )
+            self.assertEqual(strict_res.returncode, 2)
+            s_data = json.loads(strict_res.stdout)
+            self.assertGreaterEqual(len(s_data["secret_findings"]), 10)
+            for raw_s in all_v19_secrets:
+                self.assertNotIn(raw_s, strict_res.stdout, f"Strict output leaked: {raw_s}")
+            # Safe negative config MUST NOT appear in findings
+            self.assertFalse(any(f["rel_path"].endswith("safe-config.json") for f in s_data["secret_findings"]))
+
+            # Redact mode MUST redact all 10 secrets cleanly
+            red_res = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ws),
+                "--output",
+                str(out),
+                "--format",
+                "dir",
+                "--dir-name",
+                "v19-redacted",
+                "--secret-mode",
+                "redact",
+                "--execute",
+                "--json",
+            )
+            self.assertEqual(red_res.returncode, 0, red_res.stderr)
+            backed_mem = (out / "v19-redacted" / "files" / "MEMORY.md").read_text(encoding="utf-8")
+            for raw_s in all_v19_secrets:
+                self.assertNotIn(raw_s, backed_mem, f"Redacted MEMORY.md leaked: {raw_s}")
+
+            # 2. Clean workspace with active + archived cron UUIDs across multiple dirs
+            (ws / "MEMORY.md").write_text("# Memory\nClean.\n", encoding="utf-8")
+            (ws / "workspace" / "cron.d" / "active.cron").write_text(
+                "0 8 * * * run --job 11111111-1111-1111-1111-111111111111\n", encoding="utf-8"
+            )
+            (ws / "workspace" / "cron.d" / "archive" / "old.cron").write_text(
+                "0 9 * * * run --job 22222222-2222-2222-2222-222222222222\n", encoding="utf-8"
+            )
+            (ws / "workspace" / "cron.d" / "backups" / "bak.cron").write_text(
+                "0 10 * * * run --job 33333333-3333-3333-3333-333333333333\n", encoding="utf-8"
+            )
+            (ws / "memory" / "archive" / "cron-history.md").write_text(
+                "# Archived Cron Definitions\n"
+                "- Old job A: 44444444-4444-4444-4444-444444444444\n"
+                "- Old job B: 55555555-5555-5555-5555-555555555555\n",
+                encoding="utf-8",
+            )
+            (ws / "your_files" / "old-schedules.json").write_text(
+                json.dumps({"archived_job_id": "66666666-6666-6666-6666-666666666666", "schedule": "0 7 * * *"}),
+                encoding="utf-8",
+            )
+
+            clean_bak = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ws),
+                "--output",
+                str(out),
+                "--format",
+                "zip,tar.gz,dir",
+                "--dir-name",
+                "v19-clean",
+                "--secret-mode",
+                "strict",
+                "--execute",
+                "--json",
+            )
+            self.assertEqual(clean_bak.returncode, 0, clean_bak.stderr)
+            cb_data = json.loads(clean_bak.stdout)
+            # Expanded UUID warning MUST capture ALL 6 UUIDs across ALL 5 files (active + archived)!
+            self.assertEqual(cb_data["summary"]["cron_uuid_refs"]["count"], 6)
+            self.assertEqual(cb_data["summary"]["cron_uuid_refs"]["files"], 5)
+            self.assertTrue(any("6 UUID-like" in w and "5 cron/archived" in w for w in cb_data["warnings"]))
+
+            artifacts = {a["format"]: Path(a["path"]) for a in cb_data["artifacts"]}
+            snap_dir = artifacts["dir"]
+            snap_zip = artifacts["zip"]
+            snap_tar = artifacts["tar.gz"]
+
+            # 3. RESTORE_NOTE.md SHA-256 MUST be in MANIFEST.json; tamper & delete MUST fail verify & drill!
+            manifest = json.loads((snap_dir / "MANIFEST.json").read_text(encoding="utf-8"))
+            self.assertTrue(manifest.get("restore_note_sha256"))
+            v_ok = run_cli(RESTORE, "--backup", str(snap_dir), "--verify-only", "--json")
+            self.assertEqual(v_ok.returncode, 0, v_ok.stderr)
+            self.assertIn("RESTORE_NOTE.md", json.loads(v_ok.stdout)["verified_extras"])
+
+            orig_note = (snap_dir / "RESTORE_NOTE.md").read_bytes()
+            (snap_dir / "RESTORE_NOTE.md").write_bytes(orig_note + b"\ntampered")
+            self.assertEqual(run_cli(RESTORE, "--backup", str(snap_dir), "--verify-only").returncode, 2)
+            self.assertEqual(run_cli(RESTORE, "--backup", str(snap_dir), "--drill").returncode, 2)
+
+            (snap_dir / "RESTORE_NOTE.md").unlink()
+            self.assertEqual(run_cli(RESTORE, "--backup", str(snap_dir), "--verify-only").returncode, 2)
+            (snap_dir / "RESTORE_NOTE.md").write_bytes(orig_note)
+            self.assertEqual(run_cli(RESTORE, "--backup", str(snap_dir), "--verify-only").returncode, 0)
+
+            # 4. verify_backup MUST reject unregistered root files, traversal (../), absolute (/), backslash, symlinks!
+            # 4a) Extra root file in dir backup
+            (snap_dir / "unlisted-root.txt").write_text("sneaky", encoding="utf-8")
+            v_root_dir = run_cli(RESTORE, "--backup", str(snap_dir), "--verify-only", "--json")
+            self.assertEqual(v_root_dir.returncode, 2)
+            self.assertTrue(any("unregistered" in e.lower() for e in json.loads(v_root_dir.stdout)["errors"]))
+            (snap_dir / "unlisted-root.txt").unlink()
+
+            # 4b) Unlisted HANDOVER.md when manifest has handover_sha256=None
+            (snap_dir / "HANDOVER.md").write_text("injected handover", encoding="utf-8")
+            self.assertEqual(run_cli(RESTORE, "--backup", str(snap_dir), "--verify-only").returncode, 2)
+            (snap_dir / "HANDOVER.md").unlink()
+
+            # 4c) Poisoned ZIPs: root extra, ../escape.txt, /etc/evil.txt, backslash
+            def clone_zip_with(extra_name: str, extra_data: bytes = b"evil") -> Path:
+                dst = base / f"poison-{abs(hash(extra_name))}.zip"
+                with zipfile.ZipFile(snap_zip, "r") as zin, zipfile.ZipFile(dst, "w") as zout:
+                    for info in zin.infolist():
+                        zout.writestr(info, zin.read(info))
+                    zout.writestr(extra_name, extra_data)
+                return dst
+
+            for bad_entry in (
+                "sneaky-root.txt",
+                "tools/backdoor.py",
+                "../escape.txt",
+                "/etc/evil.txt",
+                "files\\backslash.txt",
+            ):
+                pz = clone_zip_with(bad_entry)
+                res_pz = run_cli(RESTORE, "--backup", str(pz), "--verify-only", "--json")
+                self.assertEqual(res_pz.returncode, 2, f"verify MUST reject zip entry {bad_entry!r}")
+
+            # 4d) Poisoned TAR.GZ with ../escape.txt, /etc/passwd, and symlink member
+            for mode_name, make_member in (
+                ("traversal", lambda: (tarfile.TarInfo("../escape.txt"), b"x")),
+                ("absolute", lambda: (tarfile.TarInfo("/etc/evil.txt"), b"x")),
+                ("symlink", lambda: (self._make_tar_symlink("files/link.md", "/etc/passwd"), None)),
+            ):
+                ptar = base / f"poison-{mode_name}.tar.gz"
+                with tarfile.open(snap_tar, "r:gz") as tin, tarfile.open(ptar, "w:gz") as tout:
+                    for m in tin.getmembers():
+                        fobj = tin.extractfile(m)
+                        tout.addfile(m, fobj)
+                    bad_ti, bad_bytes = make_member()
+                    if bad_bytes is not None:
+                        bad_ti.size = len(bad_bytes)
+                        tout.addfile(bad_ti, io.BytesIO(bad_bytes))
+                    else:
+                        tout.addfile(bad_ti)
+                res_pt = run_cli(RESTORE, "--backup", str(ptar), "--verify-only", "--json")
+                self.assertEqual(res_pt.returncode, 2, f"verify MUST reject tar {mode_name}")
+
+    @staticmethod
+    def _make_tar_symlink(name: str, target: str):
+        import tarfile
+
+        ti = tarfile.TarInfo(name)
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = target
+        return ti
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

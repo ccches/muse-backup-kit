@@ -461,16 +461,39 @@ def inventory_cron_and_routines(
     ex_out = exempted_out if exempted_out is not None else []
     workspace_jobs: List[Dict[str, object]] = []
     seen_rel = set()
-    uuid_total_count = 0
-    uuid_files_count = 0
+    uuid_by_file: Dict[str, int] = {}
+
+    # Inside cron/automation dirs, keep archive/backups subdirs (only skip VCS/caches/deps)
+    cron_skip_dirs = {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".cache",
+        ".pytest_cache",
+    }
 
     for prefix, base in _layer_roots(workspace):
-        for folder_name in sorted(AUTOMATION_DIRS):
+        # Discover canonical AUTOMATION_DIRS plus sibling archived cron dirs (e.g. cron-archive/, cron.d.bak/)
+        candidate_folders = set(AUTOMATION_DIRS)
+        try:
+            for child in base.iterdir():
+                if child.is_dir() and not child.is_symlink():
+                    low_name = child.name.lower()
+                    if "cron" in low_name or low_name in {"archived-routines", "archived_routines"}:
+                        candidate_folders.add(child.name)
+        except OSError:
+            pass
+
+        for folder_name in sorted(candidate_folders):
             root = base / folder_name
             if not root.is_dir() or root.is_symlink():
                 continue
             for cur, dirs, files in os.walk(root, topdown=True, followlinks=False):
-                dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS]
+                dirs[:] = [d for d in sorted(dirs) if d not in cron_skip_dirs and not (Path(cur) / d).is_symlink()]
                 for fname in sorted(files):
                     fpath = Path(cur) / fname
                     if fpath.is_symlink():
@@ -485,9 +508,6 @@ def inventory_cron_and_routines(
                     try:
                         raw = fpath.read_text(encoding="utf-8", errors="replace")
                         file_uuid_count = len(UUID_RE.findall(raw))
-                        if file_uuid_count > 0:
-                            uuid_total_count += file_uuid_count
-                            uuid_files_count += 1
 
                         # Collect line indices of up to 6 non-empty, non-comment preview lines
                         preview_line_nos: List[int] = []
@@ -541,6 +561,8 @@ def inventory_cron_and_routines(
                         pass
 
                     safe_rel = _safe_inventory_path(rel, secret_mode, allowlist, f_out, ex_out)
+                    if file_uuid_count > 0:
+                        uuid_by_file[safe_rel] = file_uuid_count
                     workspace_jobs.append(
                         {
                             "rel_path": safe_rel,
@@ -594,8 +616,9 @@ def inventory_cron_and_routines(
         "workspace_files": workspace_jobs,
         "system_crontab": system_crontab,
         "uuid_identifier_refs": {
-            "count": uuid_total_count,
-            "files": uuid_files_count,
+            "count": sum(uuid_by_file.values()),
+            "files": len(uuid_by_file),
+            "by_file": uuid_by_file,
         },
     }
 

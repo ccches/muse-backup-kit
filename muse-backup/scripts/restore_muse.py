@@ -20,12 +20,13 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import tarfile
 import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -55,6 +56,8 @@ class BackupReader:
             raise FileNotFoundError(f"Backup not found: {self.backup_path}")
         self.kind = self._detect_kind()
         self._entries: Dict[str, bytes] = {}
+        self.unsafe_entries: List[str] = []
+        self.duplicate_entries: List[str] = []
         self._load_all()
 
     def _detect_kind(self) -> str:
@@ -71,12 +74,44 @@ class BackupReader:
             return "tar.gz"
         raise ValueError(f"Unsupported backup format: {self.backup_path}")
 
+    def _normalize_archive_path(self, raw_name: str, is_dir: bool = False) -> Optional[str]:
+        """Validate raw archive member path WITHOUT stripping leading '/' or '../'.
+
+        Only strips benign leading './' prefix emitted by tar. Records any unsafe path
+        (absolute, backslash, drive prefix, or '..' traversal) in self.unsafe_entries.
+        """
+        if not raw_name:
+            return None
+        if raw_name.startswith("/") or raw_name.startswith("\\"):
+            self.unsafe_entries.append(f"Unsafe absolute path in archive: {raw_name!r}")
+            return None
+        if "\\" in raw_name:
+            self.unsafe_entries.append(f"Unsafe backslash path in archive: {raw_name!r}")
+            return None
+
+        cleaned = raw_name
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        if is_dir:
+            cleaned = cleaned.rstrip("/")
+            if not cleaned or cleaned == ".":
+                return None
+
+        parts = cleaned.split("/")
+        if not cleaned or any(part in ("", ".", "..") for part in parts):
+            self.unsafe_entries.append(f"Unsafe traversal/malformed path in archive: {raw_name!r}")
+            return None
+        if ":" in parts[0]:
+            self.unsafe_entries.append(f"Unsafe drive prefix in archive: {raw_name!r}")
+            return None
+        return cleaned
+
     def _strip_optional_wrapper(self, raw_map: Dict[str, bytes]) -> Dict[str, bytes]:
         if "MANIFEST.json" in raw_map:
             return raw_map
         # Support backups wrapped in a single top-level directory
         prefixes = {k.split("/", 1)[0] for k in raw_map if "/" in k}
-        if len(prefixes) == 1:
+        if len(prefixes) == 1 and all("/" in k for k in raw_map):
             prefix = next(iter(prefixes)) + "/"
             stripped = {k[len(prefix) :]: v for k, v in raw_map.items() if k.startswith(prefix)}
             if "MANIFEST.json" in stripped:
@@ -86,30 +121,60 @@ class BackupReader:
     def _load_all(self) -> None:
         raw_map: Dict[str, bytes] = {}
         if self.kind == "dir":
-            for root, _, files in os.walk(self.backup_path, followlinks=False):
+            for root, dirs, files in os.walk(self.backup_path, topdown=True, followlinks=False):
                 root_p = Path(root)
                 # Ignore .git directory when restoring directly from a cloned backup repo
-                if ".git" in root_p.relative_to(self.backup_path).parts:
-                    continue
-                for fname in files:
-                    fpath = root_p / fname
-                    if fpath.is_symlink():
+                kept_dirs: List[str] = []
+                for d in sorted(dirs):
+                    if d == ".git":
                         continue
+                    d_path = root_p / d
+                    if d_path.is_symlink():
+                        rel_d = d_path.relative_to(self.backup_path).as_posix()
+                        self.unsafe_entries.append(f"Unsafe symlink directory in backup: {rel_d}")
+                        continue
+                    kept_dirs.append(d)
+                dirs[:] = kept_dirs
+
+                for fname in sorted(files):
+                    fpath = root_p / fname
                     rel = fpath.relative_to(self.backup_path).as_posix()
+                    if fpath.is_symlink():
+                        self.unsafe_entries.append(f"Unsafe symlink file in backup: {rel}")
+                        continue
                     raw_map[rel] = fpath.read_bytes()
         elif self.kind == "zip":
             with zipfile.ZipFile(self.backup_path, "r") as zf:
                 for info in zf.infolist():
-                    if info.is_dir():
+                    mode = info.external_attr >> 16
+                    if stat.S_ISLNK(mode):
+                        self.unsafe_entries.append(f"Unsafe symlink member in zip: {info.filename!r}")
                         continue
-                    norm = info.filename.lstrip("./")
+                    norm = self._normalize_archive_path(info.filename, is_dir=info.is_dir())
+                    if info.is_dir() or norm is None:
+                        continue
+                    if norm in raw_map:
+                        self.duplicate_entries.append(norm)
+                        continue
                     raw_map[norm] = zf.read(info)
         elif self.kind == "tar.gz":
             with tarfile.open(self.backup_path, "r:*") as tf:
                 for member in tf.getmembers():
-                    if not member.isfile():
+                    if member.issym() or member.islnk():
+                        self.unsafe_entries.append(f"Unsafe symlink/hardlink member in tar: {member.name!r}")
                         continue
-                    norm = member.name.lstrip("./")
+                    if member.isdir():
+                        self._normalize_archive_path(member.name, is_dir=True)
+                        continue
+                    if not member.isfile():
+                        self.unsafe_entries.append(f"Unsafe non-regular member in tar: {member.name!r}")
+                        continue
+                    norm = self._normalize_archive_path(member.name, is_dir=False)
+                    if norm is None:
+                        continue
+                    if norm in raw_map:
+                        self.duplicate_entries.append(norm)
+                        continue
                     extracted = tf.extractfile(member)
                     if extracted is not None:
                         raw_map[norm] = extracted.read()
@@ -141,14 +206,24 @@ class BackupReader:
     def list_payload_paths(self) -> List[str]:
         return sorted(k[len("files/") :] for k in self._entries if k.startswith("files/"))
 
+    def list_all_entry_paths(self) -> List[str]:
+        return sorted(self._entries.keys())
+
 
 def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
     manifest = reader.read_manifest()
     entries = manifest.get("files", [])
     errors: List[str] = []
     verified_count = 0
-    manifest_paths = set()
+    manifest_paths: Set[str] = set()
 
+    # 1. Fail on any unsafe archive member (traversal, absolute path, backslash, symlink, duplicate)
+    for unsafe_msg in reader.unsafe_entries:
+        errors.append(unsafe_msg)
+    for dup_name in sorted(set(reader.duplicate_entries)):
+        errors.append(f"Duplicate archive entry detected: {dup_name}")
+
+    # 2. Verify every payload file registered in MANIFEST.json
     for entry in entries:
         rel_path = str(entry["rel_path"])
         try:
@@ -179,14 +254,17 @@ def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
 
         verified_count += 1
 
-    extra_files = sorted(set(reader.list_payload_paths()) - manifest_paths)
-    if extra_files:
-        errors.append(f"Unexpected unlisted files in backup payload: {', '.join(extra_files[:5])}")
+    extra_payload = sorted(set(reader.list_payload_paths()) - manifest_paths)
+    if extra_payload:
+        errors.append(f"Unexpected unlisted files in backup payload: {', '.join(extra_payload[:5])}")
 
+    # 3. Verify all registered metadata & extra artifacts in MANIFEST.json
     verified_extras: List[str] = []
+    allowed_archive_entries: Set[str] = {"MANIFEST.json"} | {f"files/{p}" for p in manifest_paths}
 
     expected_state_sha = manifest.get("state_inventory_sha256")
     if expected_state_sha:
+        allowed_archive_entries.add("STATE_INVENTORY.json")
         state_bytes = reader.read_state_inventory_bytes()
         if state_bytes is None:
             errors.append("Missing STATE_INVENTORY.json referenced by manifest.")
@@ -195,8 +273,26 @@ def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
         else:
             verified_extras.append("STATE_INVENTORY.json")
 
+    expected_note_sha = manifest.get("restore_note_sha256")
+    if expected_note_sha:
+        allowed_archive_entries.add("RESTORE_NOTE.md")
+        note_bytes = reader.read_entry_bytes("RESTORE_NOTE.md")
+        if note_bytes is None:
+            errors.append("Missing RESTORE_NOTE.md referenced by manifest.")
+        elif sha256_bytes(note_bytes) != str(expected_note_sha):
+            errors.append("Checksum mismatch for RESTORE_NOTE.md.")
+        else:
+            verified_extras.append("RESTORE_NOTE.md")
+    else:
+        # Backward compatibility for pre-v1.9 manifests that did not yet record restore_note_sha256
+        schema_ver = str(manifest.get("schema_version") or "")
+        if schema_ver.startswith(("1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8")):
+            if reader.read_entry_bytes("RESTORE_NOTE.md") is not None:
+                allowed_archive_entries.add("RESTORE_NOTE.md")
+
     expected_restore_sha = manifest.get("bundled_restore_script_sha256")
     if expected_restore_sha:
+        allowed_archive_entries.add("tools/restore_muse.py")
         rs_bytes = reader.read_entry_bytes("tools/restore_muse.py")
         if rs_bytes is None:
             errors.append("Missing tools/restore_muse.py referenced by manifest.")
@@ -207,6 +303,7 @@ def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
 
     expected_handover_sha = manifest.get("handover_sha256")
     if expected_handover_sha:
+        allowed_archive_entries.add("HANDOVER.md")
         ho_bytes = reader.read_entry_bytes("HANDOVER.md")
         if ho_bytes is None:
             errors.append("Missing HANDOVER.md referenced by manifest.")
@@ -215,11 +312,21 @@ def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
         else:
             verified_extras.append("HANDOVER.md")
 
+    # 4. Reject ANY unregistered entries anywhere in the archive (root, tools/, arbitrary subdirs)
+    unregistered_entries = sorted(
+        e for e in (set(reader.list_all_entry_paths()) - allowed_archive_entries) if not e.startswith("files/")
+    )
+    if unregistered_entries:
+        errors.append(
+            f"Unexpected unregistered entries in backup archive: {', '.join(unregistered_entries[:8])}"
+        )
+
     report = {
         "valid": len(errors) == 0,
         "snapshot_id": manifest.get("snapshot_id"),
         "created_at_utc": manifest.get("created_at_utc"),
         "has_state_inventory": reader.read_state_inventory_bytes() is not None,
+        "has_restore_note": reader.read_entry_bytes("RESTORE_NOTE.md") is not None,
         "has_bundled_restore_script": reader.read_entry_bytes("tools/restore_muse.py") is not None,
         "has_handover": reader.read_entry_bytes("HANDOVER.md") is not None,
         "verified_files": verified_count,

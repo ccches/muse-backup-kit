@@ -12,7 +12,7 @@ description: >-
 license: MIT
 metadata:
   author: ccches
-  version: "1.8.0"
+  version: "1.9.0"
   compatibility: "Meta Muse Secure VM (dual-layer /home/hatch + workspace/ & flat layouts), Python 3.8+ stdlib only"
 ---
 
@@ -187,4 +187,4 @@ Read [references/restore-guide.md](./references/restore-guide.md) and [reference
 - **Mandatory restore drill**: Always run `--drill` after creating a backup so corruption or packaging bugs are caught immediately.
 - **No silent overwrites**: Same-second `.zip`/`.tar.gz` archives get automatic `-01`/`-02` suffixes; `--format dir` refuses existing non-empty directories unless `--overwrite-dir` + existing `MANIFEST.json` (preserving `.git/`).
 - **Threat model & metadata limits**: Unsigned SHA-256 hashes defend against accidental corruption and payload-only tampering, NOT simultaneous modification of both files and `MANIFEST.json` (encrypt/sign externally before untrusted storage). Empty directories, POSIX executable bits, and `mtime` are not restored automatically.
-- **Treat backups as private**: Even with text + binary secret scanning (`Bearer`, JWT, URL creds, Cookie/Session, bare `token:`, short passwords, Chinese `密码/密钥/令牌`, binary tokens), memory prose can still contain personal identifiers or hostnames. Never push to a public GitHub repo.
+- **Treat backups as private**: Even with text + binary + filename secret scanning (`aws_secret_access_key` & compound cloud/DB secret labels, JSON key quoting, `Bearer`, JWT, URL creds, Cookie/Session, bare `token:`, short passwords, Chinese `密码/密钥/令牌`, binary tokens) and strict archive verification (`MANIFEST.json` covers payload + `STATE_INVENTORY.json` + `RESTORE_NOTE.md` + `tools/restore_muse.py` + `HANDOVER.md`, rejecting any unregistered, traversal, absolute, or symlink entries), memory prose can still contain personal identifiers or hostnames. Never push to a public GitHub repo.

@@ -45,7 +45,7 @@ from discover_muse import (  # noqa: E402
     resolve_categories,
     scan_workspace,
 )
-from inventory_runtime import build_state_inventory  # noqa: E402
+from inventory_runtime import UUID_RE, build_state_inventory  # noqa: E402
 from secret_scanner import (  # noqa: E402
     BINARY_SECRET_PATTERNS,
     INLINE_EXEMPT_MARKER,
@@ -53,14 +53,29 @@ from secret_scanner import (  # noqa: E402
     PLACEHOLDER_SUBSTRINGS,
     SECRET_PATTERNS,
     SecretAllowlist,
+    is_likely_text,
     scan_and_redact,
     scan_and_redact_text,
     scan_binary_secrets,
     scan_path_secrets,
 )
 
-SCHEMA_VERSION = "1.8.0"
+SCHEMA_VERSION = "1.9.0"
 REPO_URL = "https://github.com/ccches/muse-backup-kit"
+
+CRON_ARCHIVE_PATH_HINTS = (
+    "cron",
+    "schedule",
+    "routine",
+    "automation",
+    "loop",
+    "archive",
+    "archived",
+    "job",
+)
+CRON_CONTEXT_RE = re.compile(
+    r"(?i)(?:\bcron\b|/loop\b|\bschedule[sd]?\b|\bjob[_-]?id\b|\bcron[_-]?id\b|\btask[_-]?id\b|\broutine[s]?\b|\barchived?\b|定时|计划任务|归档)"
+)
 
 HANDOVER_REQUIRED_SECTIONS: List[Tuple[str, re.Pattern[str]]] = [
     ("identity_ui", re.compile(r"(?i)(identity|avatar|voice|persona|用户身份|助手身份|头像|语音)")),
@@ -415,6 +430,14 @@ def run_backup(
     quarantined_binaries: List[Dict[str, object]] = []
     quarantined_secret_filenames: List[Dict[str, object]] = []
     category_counts: Dict[str, int] = {}
+    cron_uuid_by_file: Dict[str, int] = {}
+
+    # Seed from inventory_cron_and_routines (covers active cron.d + sibling archived cron dirs)
+    inv_uuid_refs = state_inventory.get("cron_and_routines", {}).get("uuid_identifier_refs", {})
+    if isinstance(inv_uuid_refs, dict) and isinstance(inv_uuid_refs.get("by_file"), dict):
+        for r_path, cnt in inv_uuid_refs["by_file"].items():
+            if int(cnt) > 0:
+                cron_uuid_by_file[str(r_path)] = int(cnt)
 
     for item in included:
         masked_rel, fn_findings, fn_exempted = scan_path_secrets(
@@ -467,6 +490,19 @@ def run_backup(
 
         digest = sha256_bytes(processed)
         payloads.append((item.rel_path, processed))
+
+        # Detect cron / archived automation UUID identifiers across ALL included core text files
+        if is_likely_text(processed):
+            rel_low = item.rel_path.lower()
+            text_body = processed.decode("utf-8", errors="replace")
+            uuid_hits = UUID_RE.findall(text_body)
+            if uuid_hits and (
+                item.category == "automations"
+                or any(hint in rel_low for hint in CRON_ARCHIVE_PATH_HINTS)
+                or bool(CRON_CONTEXT_RE.search(text_body))
+            ):
+                cron_uuid_by_file[masked_rel] = len(uuid_hits)
+
         manifest_files.append(
             {
                 "rel_path": item.rel_path,
@@ -647,11 +683,15 @@ def run_backup(
         warnings.append(
             f"{len(inventory_only_findings)} secret(s) detected & redacted in STATE_INVENTORY.json/RESTORE_NOTE.md previews: {sample_inv}"
         )
-    cron_uuids = state_inventory.get("cron_and_routines", {}).get("uuid_identifier_refs", {})
-    if isinstance(cron_uuids, dict) and int(cron_uuids.get("count", 0)) > 0:
+    total_cron_uuids = sum(cron_uuid_by_file.values())
+    total_cron_uuid_files = len(cron_uuid_by_file)
+    if total_cron_uuids > 0:
+        sample_uuid_files = ", ".join(sorted(cron_uuid_by_file.keys())[:5])
+        more_u = f" (+{total_cron_uuid_files - 5} more)" if total_cron_uuid_files > 5 else ""
         warnings.append(
-            f"Detected {cron_uuids['count']} UUID-like environment/job identifier(s) across "
-            f"{cron_uuids['files']} cron/automation file(s) — verify or remap IDs after migrating."
+            f"Detected {total_cron_uuids} UUID-like environment/job identifier(s) across "
+            f"{total_cron_uuid_files} cron/archived automation file(s) ({sample_uuid_files}{more_u}) "
+            "— verify or remap IDs after migrating."
         )
     if handover_validation is not None and not handover_validation["valid"]:
         missing_s = ", ".join(handover_validation["missing_sections"])
@@ -707,6 +747,7 @@ def run_backup(
         "profile": profile,
         "selected_categories": cats,
         "state_inventory_sha256": sha256_bytes(state_bytes),
+        "restore_note_sha256": None,
         "bundled_restore_script_sha256": (
             sha256_bytes(bundled_restore_bytes) if bundled_restore_bytes is not None else None
         ),
@@ -720,6 +761,11 @@ def run_backup(
             "excluded_files": len(excluded) + len(quarantined_binaries) + len(quarantined_secret_filenames),
             "skipped_oversized_files": oversized_excluded,
             "skipped_opt_in_zones": skipped_opt_in,
+            "cron_uuid_refs": {
+                "count": total_cron_uuids,
+                "files": total_cron_uuid_files,
+                "sample_files": sorted(cron_uuid_by_file.keys())[:10],
+            },
         },
         "security": {
             "secret_mode": secret_mode,
@@ -741,13 +787,14 @@ def run_backup(
         + quarantined_secret_filenames,
     }
 
-    manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     note_bytes = build_restore_note(
         manifest,
         state_inventory,
         has_handover=handover_bytes is not None,
         has_bundled_restore=bundled_restore_bytes is not None,
     ).encode("utf-8")
+    manifest["restore_note_sha256"] = sha256_bytes(note_bytes)
+    manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
     extras: List[Tuple[str, bytes]] = [
         ("MANIFEST.json", manifest_bytes),
