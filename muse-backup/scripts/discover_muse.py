@@ -49,6 +49,7 @@ CORE_IDENTITY_FILES = {
     "system.md",
     "persona.md",
     "preferences.md",
+    "proactive_preferences.md",
     "claude.md",
     "gemini.md",
 }
@@ -63,7 +64,11 @@ MEMORY_ROOT_FILES = {
 ANCHOR_FILES = CORE_IDENTITY_FILES | MEMORY_ROOT_FILES
 
 MEMORY_DIRS = {"memory", "memories", "journal", "journals", "notes"}
+GOALS_DIRS = {"goals"}
+USER_FILES_DIRS = {"your_files"}
 DERIVED_MEMORY_DIR_NAMES = {
+    "bank",
+    "banks",
     "derived",
     "derived-memory",
     "derived_memory",
@@ -309,6 +314,8 @@ JUNK_FILE_GLOBS = (
 CORE_CATEGORIES = (
     "core_identity",
     "memory",
+    "goals",
+    "user_files",
     "skills",
     "connectors",
     "automations",
@@ -367,6 +374,8 @@ def _dir_signals(path: Path) -> Tuple[int, List[str], bool]:
 
     signal_dirs = (
         "memory",
+        "goals",
+        "your_files",
         "skills",
         "custom-skills",
         "custom-connectors",
@@ -562,6 +571,14 @@ def _classify_logical_parts(parts_l: Sequence[str], rel_posix: str) -> str:
         ):
             return "derived_memory"
         return "memory"
+
+    # Goals (goals/, workspace/goals/)
+    if parts_l[0] in GOALS_DIRS:
+        return "goals"
+
+    # User-managed personal files (your_files/, workspace/your_files/)
+    if parts_l[0] in USER_FILES_DIRS:
+        return "user_files"
 
     # Skills directories (custom-skills/, skills/, .agents/skills/, etc.)
     if parts_l[0] in SKILL_TOP_DIRS:
@@ -773,6 +790,7 @@ def summarize_inventory(
     profile: str = "core",
     selected_categories: Optional[Sequence[str]] = None,
     layout: Optional[Dict[str, object]] = None,
+    show_credential_paths: bool = False,
 ) -> Dict[str, object]:
     by_category: Dict[str, Dict[str, object]] = {}
     for cat in ALL_CATEGORIES:
@@ -785,7 +803,15 @@ def summarize_inventory(
             }
 
     skipped_opt_in: Dict[str, Dict[str, object]] = {}
+    cred_count = 0
+    public_excluded: List[Dict[str, object]] = []
     for e in excluded:
+        if e.reason == "credential_file":
+            cred_count += 1
+            if show_credential_paths:
+                public_excluded.append(asdict(e))
+            continue
+        public_excluded.append(asdict(e))
         if e.reason.startswith("opt_in_zone_skipped:") and e.category:
             bucket = skipped_opt_in.setdefault(
                 e.category, {"count": 0, "total_bytes": 0, "sample_files": []}
@@ -805,9 +831,10 @@ def summarize_inventory(
         "total_included_files": len(included),
         "total_included_bytes": sum(f.size for f in included),
         "total_excluded_files": len(excluded),
+        "excluded_credential_files": cred_count,
         "categories": by_category,
         "skipped_opt_in_zones": skipped_opt_in,
-        "excluded": [asdict(e) for e in excluded],
+        "excluded": public_excluded,
     }
 
 
@@ -861,12 +888,15 @@ def print_human_report(summary: Dict[str, object]) -> None:
                 f"  - {zone:<16} {info['count']:>4} files  ({_human_size(info['total_bytes'])})  e.g. {samples}"
             )
 
+    cred_count = int(summary.get("excluded_credential_files", 0))
     hard_excluded = [
         e for e in summary["excluded"] if not str(e["reason"]).startswith("opt_in_zone_skipped:")
     ]
-    if hard_excluded:
+    if cred_count or hard_excluded:
         print()
-        print("Security / Cache Exclusions (first 15):")
+        print("Security / Cache Exclusions:")
+        if cred_count:
+            print(f"  - [credential files excluded: {cred_count} (paths hidden for privacy)]")
         for item in hard_excluded[:15]:
             print(f"  - {item['rel_path']}  [{item['reason']}]")
         if len(hard_excluded) > 15:
@@ -896,6 +926,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Explicit comma-separated category override.",
     )
     parser.add_argument("--max-file-mb", type=float, default=25.0, help="Max file size in MB (default: 25).")
+    parser.add_argument(
+        "--show-credential-paths",
+        action="store_true",
+        help="Include excluded credential file paths in local output (hidden by default for privacy).",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
@@ -924,6 +959,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         profile=args.profile if not explicit else "custom",
         selected_categories=selected,
         layout=layout,
+        show_credential_paths=args.show_credential_paths,
     )
 
     if args.json:

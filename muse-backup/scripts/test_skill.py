@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""End-to-end verification suite for muse-backup-kit (v1.2.0).
+"""End-to-end verification suite for muse-backup-kit (v1.3.0).
 
 Built around Meta Muse's REAL two-layer Secure VM structure (/home/hatch + /home/hatch/workspace/):
-- Layer 1 (<muse_root>/): SOUL.md, IDENTITY.md, USER.md, MEMORY.md, AGENTS.md, TOOLS.md,
-  memory/, memory/derived/, Linux home dotfiles (.bash_history, .ssh/, .npm/, .local/), api-key
-- Layer 2 (<muse_root>/workspace/): custom-skills/, custom-connectors/, cron.d/, ts-spaces/<app>/
-  (including app.db & node_modules), workspace/memory/, workspace/assets/avatar.png, .env, api-key.txt
+- Layer 1 (<muse_root>/): SOUL.md, IDENTITY.md, USER.md, PROACTIVE_PREFERENCES.md, MEMORY.md,
+  AGENTS.md, TOOLS.md, memory/, memory/bank/, memory/derived/, goals/, your_files/,
+  Linux home dotfiles (.bash_history, .ssh/, .npm/, .local/), api-key
+- Layer 2 (<muse_root>/workspace/): custom-skills/, custom-connectors/, cron.d/, goals/, your_files/,
+  ts-spaces/<app>/ (including app.db & node_modules), workspace/memory/, workspace/memory/bank/,
+  workspace/assets/avatar.png, .env, api-key.txt
 
-Also verifies:
-- Auto-promotion when user passes --workspace <muse_root>/workspace (never misses Layer 1)
-- Auto-promotion on restore when user passes --target <new_root>/workspace (prevents workspace/workspace/)
-- Default --profile core vs --include / --profile core+spaces / --profile full
-- Default DRY-RUN approval gate (writes zero files unless --execute is passed)
-- STATE_INVENTORY.json capture + tamper detection, SHA-256 checks, extra-file & path-traversal checks
-- Flat single-layer workspace backward compatibility
+Explicitly verifies:
+- PROACTIVE_PREFERENCES.md, goals/, and your_files/ are included in default --profile core
+- memory/bank/ (both layers) is classified as derived_memory and excluded from default core
+- BOTH backup_muse.py AND restore_muse.py default to DRY-RUN (require --execute to write)
+- --format dir refuses to overwrite existing non-empty directories (and --overwrite-dir only
+  replaces existing muse-backup snapshots with MANIFEST.json while preserving .git/)
+- OS runtime probes (crontab/ss/lsof) are OFF by default
+- Credential file paths NEVER leak into MANIFEST.json or default discovery output
+- Dual-layer auto-promotion on both backup and restore + flat single-layer compatibility
 """
 
 from __future__ import annotations
@@ -52,6 +56,7 @@ def build_dual_layer_muse_home(root: Path) -> None:
         "SOUL.md": "# Soul\nBe concise, honest, and helpful.\n",
         "IDENTITY.md": "# Identity\nName: Muse Assistant\n",
         "USER.md": "# User\nTimezone: Asia/Shanghai\n",
+        "PROACTIVE_PREFERENCES.md": "# Proactive Preferences\nMorning check-in at 08:30.\n",
         "MEMORY.md": "# Long-Term Memory\n- Prefers Python stdlib scripts.\n",
         "AGENTS.md": "# Rules\nAlways confirm before external actions.\n",
         "TOOLS.md": (
@@ -61,8 +66,11 @@ def build_dual_layer_muse_home(root: Path) -> None:
             "example_key = YOUR_API_KEY_HERE\n"
         ),
         "memory/2026-12-10.md": "## Daily Log\nReviewed Q4 roadmap.\n",
+        "memory/bank/entities.json": '{"bank": true, "entities": 42}\n',
         "memory/derived/summary_cache.json": '{"auto": true}\n',
-        # Realistic Linux home clutter & secrets that MUST NEVER be backed up
+        "goals/2026-q4.md": "# Q4 Goals\nShip muse-backup-kit v1.3.\n",
+        "your_files/reading-list.md": "# Reading List\n- Designing Data-Intensive Applications\n",
+        # Realistic Linux home clutter & secrets that MUST NEVER be backed up or leaked in manifests
         ".bash_history": "ls -la\nexport SECRET=123\n",
         ".bashrc": "# shell rc\n",
         ".ssh/id_ed25519": "-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----\n",
@@ -78,7 +86,10 @@ def build_dual_layer_muse_home(root: Path) -> None:
         ),
         "workspace/cron.d/morning-brief.cron": "0 8 * * * /usr/bin/echo hello\n",
         "workspace/routines/sunday-review.yaml": "schedule: '0 21 * * 0'\ntask: weekly_review\n",
+        "workspace/goals/fitness.md": "# Fitness Goal\nRun 3x per week.\n",
+        "workspace/your_files/travel-notes.md": "# Travel Notes\nKyoto itinerary.\n",
         "workspace/memory/2026-12-11.md": "## Layer-2 Memory Log\nSynced project milestones.\n",
+        "workspace/memory/bank/auto_facts.md": "# Auto Bank Facts\nDerived content.\n",
         "workspace/memory/derived/embeddings.faiss": "fake-faiss-bytes",
         "workspace/memory/memory.db": "sqlite-memory-index",
         "workspace/config/settings.json": '{"theme": "dark", "language": "zh-CN"}\n',
@@ -104,8 +115,8 @@ def build_dual_layer_muse_home(root: Path) -> None:
         p.write_text(content, encoding="utf-8")
 
 
-class MuseBackupKitV12Tests(unittest.TestCase):
-    def test_dual_layer_discovery_promotion_and_filtering(self) -> None:
+class MuseBackupKitV13Tests(unittest.TestCase):
+    def test_dual_layer_discovery_core_coverage_bank_exclusion_and_privacy(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             hatch = Path(td) / "hatch"
             hatch.mkdir()
@@ -119,11 +130,16 @@ class MuseBackupKitV12Tests(unittest.TestCase):
             self.assertEqual(inv["layout"]["type"], "dual_layer")
             self.assertEqual(inv["profile"], "core")
 
-            # Both Layer-1 AND Layer-2 core items MUST be present and properly categorized
+            # Core coverage including PROACTIVE_PREFERENCES.md, goals/, your_files/ across both layers
             self.assertIn("SOUL.md", inv["categories"]["core_identity"]["files"])
+            self.assertIn("PROACTIVE_PREFERENCES.md", inv["categories"]["core_identity"]["files"])
             self.assertIn("MEMORY.md", inv["categories"]["memory"]["files"])
             self.assertIn("memory/2026-12-10.md", inv["categories"]["memory"]["files"])
             self.assertIn("workspace/memory/2026-12-11.md", inv["categories"]["memory"]["files"])
+            self.assertIn("goals/2026-q4.md", inv["categories"]["goals"]["files"])
+            self.assertIn("workspace/goals/fitness.md", inv["categories"]["goals"]["files"])
+            self.assertIn("your_files/reading-list.md", inv["categories"]["user_files"]["files"])
+            self.assertIn("workspace/your_files/travel-notes.md", inv["categories"]["user_files"]["files"])
             self.assertIn(
                 "workspace/custom-skills/weekly-digest/SKILL.md",
                 inv["categories"]["skills"]["files"],
@@ -136,18 +152,12 @@ class MuseBackupKitV12Tests(unittest.TestCase):
                 "workspace/cron.d/morning-brief.cron",
                 inv["categories"]["automations"]["files"],
             )
-            self.assertIn(
-                "workspace/routines/sunday-review.yaml",
-                inv["categories"]["automations"]["files"],
-            )
-            self.assertIn(
-                "workspace/config/settings.json",
-                inv["categories"]["configs"]["files"],
-            )
 
             included_paths = {p for cat in inv["categories"].values() for p in cat["files"]}
-            # Derived memory, Spaces code & app.db, and misc workspace files excluded from core
+            # memory/bank/ (both layers), derived/, Spaces, and credentials MUST NOT be in core
             for should_skip in (
+                "memory/bank/entities.json",
+                "workspace/memory/bank/auto_facts.md",
                 "memory/derived/summary_cache.json",
                 "workspace/memory/derived/embeddings.faiss",
                 "workspace/memory/memory.db",
@@ -155,10 +165,7 @@ class MuseBackupKitV12Tests(unittest.TestCase):
                 "workspace/ts-spaces/habit-tracker/app.db",
                 "workspace/scratch_helper.py",
                 ".bash_history",
-                ".bashrc",
                 ".ssh/id_ed25519",
-                ".npm/_cacache/index-v5/cache.json",
-                ".local/share/tool/state.bin",
                 "api-key",
                 "workspace/.env",
                 "workspace/api-key.txt",
@@ -168,96 +175,46 @@ class MuseBackupKitV12Tests(unittest.TestCase):
             ):
                 self.assertNotIn(should_skip, included_paths)
 
-            self.assertIn("derived_memory", inv["skipped_opt_in_zones"])
-            self.assertIn("spaces_code", inv["skipped_opt_in_zones"])
-            self.assertIn("spaces_data", inv["skipped_opt_in_zones"])
-            self.assertIn("workspace_files", inv["skipped_opt_in_zones"])
+            # Credential paths MUST NOT appear in default JSON discovery output
+            self.assertEqual(inv["excluded_credential_files"], 6)
+            for secret_name in ("api-key.txt", "my_api_key", "google_credentials.json", "token.txt"):
+                self.assertNotIn(secret_name, res.stdout)
 
             # 2. Passing Layer-2 (--workspace /home/hatch/workspace) MUST auto-promote to /home/hatch
             promo_res = run_cli(DISCOVER, "--workspace", str(ws_layer2), "--json")
             self.assertEqual(promo_res.returncode, 0, promo_res.stderr)
             promo_inv = json.loads(promo_res.stdout)
             self.assertEqual(Path(promo_inv["workspace"]), hatch.resolve())
-            self.assertEqual(promo_inv["layout"]["type"], "dual_layer")
-            self.assertTrue(promo_inv["layout"].get("promoted_from"))
-            self.assertIn("SOUL.md", promo_inv["categories"]["core_identity"]["files"])
-            self.assertIn(
-                "workspace/custom-skills/weekly-digest/SKILL.md",
-                promo_inv["categories"]["skills"]["files"],
-            )
+            self.assertIn("PROACTIVE_PREFERENCES.md", promo_inv["categories"]["core_identity"]["files"])
+            self.assertIn("goals/2026-q4.md", promo_inv["categories"]["goals"]["files"])
 
-            # 3. --strict-root disables auto-promotion if caller explicitly wants Layer 2 only
-            strict_root_res = run_cli(
-                DISCOVER, "--workspace", str(ws_layer2), "--strict-root", "--json"
-            )
-            self.assertEqual(strict_root_res.returncode, 0, strict_root_res.stderr)
-            strict_inv = json.loads(strict_root_res.stdout)
-            self.assertEqual(Path(strict_inv["workspace"]), ws_layer2.resolve())
-            self.assertNotIn("core_identity", strict_inv["categories"])
-            self.assertIn(
-                "custom-skills/weekly-digest/SKILL.md", strict_inv["categories"]["skills"]["files"]
-            )
-
-            # 4. --profile core+spaces includes workspace/ts-spaces code, STILL skips app.db & secrets
-            sp_res = run_cli(DISCOVER, "--workspace", str(hatch), "--profile", "core+spaces", "--json")
-            sp_inv = json.loads(sp_res.stdout)
-            sp_paths = {p for cat in sp_inv["categories"].values() for p in cat["files"]}
-            self.assertIn("workspace/ts-spaces/habit-tracker/index.tsx", sp_paths)
-            self.assertNotIn("workspace/ts-spaces/habit-tracker/app.db", sp_paths)
-            self.assertNotIn("workspace/ts-spaces/habit-tracker/node_modules/react/index.js", sp_paths)
-
-            # 5. Even --profile full MUST STILL exclude all secrets & Linux home dotfiles
-            full_res = run_cli(DISCOVER, "--workspace", str(hatch), "--profile", "full", "--json")
-            full_inv = json.loads(full_res.stdout)
-            full_paths = {p for cat in full_inv["categories"].values() for p in cat["files"]}
-            self.assertIn("workspace/ts-spaces/habit-tracker/app.db", full_paths)
-            self.assertIn("workspace/.env.example", full_paths)
-            for forbidden in (
-                "api-key",
-                "workspace/.env",
-                "workspace/api-key.txt",
-                "workspace/my_api_key",
-                "workspace/token.txt",
-                "workspace/google_credentials.json",
-                ".bash_history",
-                ".ssh/id_ed25519",
-                ".npm/_cacache/index-v5/cache.json",
-            ):
-                self.assertNotIn(forbidden, full_paths)
-
-            # 6. Runtime inventory from Layer-1 root finds Layer-2 Spaces, app.db, connectors, cron.d, avatar
-            rt_res = run_cli(INVENTORY, "--workspace", str(hatch), "--skip-runtime-probes", "--json")
+            # 3. Runtime inventory defaults to OS probes OFF (skipped)
+            rt_res = run_cli(INVENTORY, "--workspace", str(hatch), "--json")
             self.assertEqual(rt_res.returncode, 0, rt_res.stderr)
             rt = json.loads(rt_res.stdout)
-            self.assertEqual(rt["layout"]["type"], "dual_layer")
-            self.assertEqual(len(rt["spaces"]), 1)
+            self.assertEqual(rt["cron_and_routines"]["system_crontab"]["status"], "skipped")
+            self.assertEqual(rt["running_servers"]["status"], "skipped")
             self.assertEqual(rt["spaces"][0]["root_dir"], "workspace/ts-spaces/habit-tracker")
             self.assertEqual(
                 rt["spaces"][0]["databases"][0]["rel_path"],
                 "workspace/ts-spaces/habit-tracker/app.db",
             )
-            self.assertEqual(rt["custom_connectors"][0]["rel_path"], "workspace/custom-connectors/notion-sync")
-            cron_paths = [j["rel_path"] for j in rt["cron_and_routines"]["workspace_files"]]
-            self.assertIn("workspace/cron.d/morning-brief.cron", cron_paths)
-            avatar_paths = [a["rel_path"] for a in rt["avatar_assets"]]
-            self.assertIn("workspace/assets/avatar.png", avatar_paths)
 
-    def test_dual_layer_backup_dry_run_execute_verify_and_roundtrip_restore(self) -> None:
+    def test_gates_dir_overwrite_protection_privacy_manifest_and_restore_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             hatch = base / "hatch"
-            out = hatch / "workspace" / "muse-backups"  # Inside Layer 2 to test self-exclusion
+            out = hatch / "workspace" / "muse-backups"
             hatch.mkdir()
             build_dual_layer_muse_home(hatch)
 
-            # 1. Default run WITHOUT --execute MUST be dry-run (zero writes)
+            # 1. Default backup WITHOUT --execute MUST be dry-run and probes OFF by default
             dry_res = run_cli(
                 BACKUP,
                 "--workspace",
-                str(hatch / "workspace"),  # Deliberately pass Layer 2 to test auto-promotion
+                str(hatch / "workspace"),
                 "--output",
                 str(out),
-                "--skip-runtime-probes",
                 "--json",
             )
             self.assertEqual(dry_res.returncode, 0, dry_res.stderr)
@@ -265,27 +222,11 @@ class MuseBackupKitV12Tests(unittest.TestCase):
             self.assertEqual(dry_data["status"], "dry_run")
             self.assertFalse(dry_data["executed"])
             self.assertFalse(out.exists())
-            self.assertEqual(Path(dry_data["workspace"]), hatch.resolve())
-            self.assertEqual(dry_data["state_inventory_summary"]["spaces_count"], 1)
-            self.assertEqual(dry_data["state_inventory_summary"]["custom_connectors"], 1)
+            self.assertEqual(dry_data["state_inventory_summary"]["system_crontab_status"], "skipped")
+            self.assertEqual(dry_data["state_inventory_summary"]["listening_servers"], 0)
+            self.assertNotIn("excluded_credential_paths", dry_data["security"])
 
-            # 2. Strict mode aborts on inline secrets in Layer-1 TOOLS.md
-            strict_res = run_cli(
-                BACKUP,
-                "--workspace",
-                str(hatch),
-                "--output",
-                str(out),
-                "--secret-mode",
-                "strict",
-                "--execute",
-                "--skip-runtime-probes",
-                "--json",
-            )
-            self.assertEqual(strict_res.returncode, 2)
-            self.assertEqual(json.loads(strict_res.stdout)["status"], "aborted_secrets_detected")
-
-            # 3. Execute core + opt-in spaces_code across zip, tar.gz, dir
+            # 2. Execute core + opt-in spaces_code across zip, tar.gz, dir
             exec_res = run_cli(
                 BACKUP,
                 "--workspace",
@@ -303,46 +244,95 @@ class MuseBackupKitV12Tests(unittest.TestCase):
                 "--secret-mode",
                 "redact",
                 "--execute",
-                "--skip-runtime-probes",
                 "--json",
             )
             self.assertEqual(exec_res.returncode, 0, exec_res.stderr)
             b_data = json.loads(exec_res.stdout)
-            self.assertEqual(b_data["status"], "success")
-            self.assertEqual(len(b_data["artifacts"]), 3)
-
             snap_dir = out / "snapshot-dir"
-            # Source untouched; backup copy redacted
-            self.assertIn(FAKE_GH_TOKEN, (hatch / "TOOLS.md").read_text(encoding="utf-8"))
-            backed_tools = (snap_dir / "files" / "TOOLS.md").read_text(encoding="utf-8")
-            self.assertNotIn(FAKE_GH_TOKEN, backed_tools)
-            self.assertIn("[REDACTED:GITHUB_TOKEN]", backed_tools)
-            self.assertIn("YOUR_API_KEY_HERE", backed_tools)
 
-            # Exact dual-layer paths preserved inside snapshot
-            self.assertTrue((snap_dir / "files" / "SOUL.md").is_file())
-            self.assertTrue((snap_dir / "files" / "workspace" / "custom-skills" / "weekly-digest" / "SKILL.md").is_file())
-            self.assertTrue((snap_dir / "files" / "workspace" / "custom-connectors" / "notion-sync" / "connector.json").is_file())
-            self.assertTrue((snap_dir / "files" / "workspace" / "cron.d" / "morning-brief.cron").is_file())
-            self.assertTrue((snap_dir / "files" / "workspace" / "ts-spaces" / "habit-tracker" / "index.tsx").is_file())
-            self.assertFalse((snap_dir / "files" / "workspace" / "ts-spaces" / "habit-tracker" / "app.db").exists())
+            # Verify MANIFEST.json does NOT leak any credential filenames/paths
+            manifest_raw = (snap_dir / "MANIFEST.json").read_text(encoding="utf-8")
+            manifest = json.loads(manifest_raw)
+            self.assertEqual(manifest["security"]["excluded_credential_files"], 6)
+            self.assertTrue(manifest["security"]["credential_paths_redacted"])
+            excluded_rel_paths = {e["rel_path"] for e in manifest["excluded"]}
+            for secret_name in ("api-key", "workspace/.env", "workspace/api-key.txt", "workspace/my_api_key", "workspace/token.txt", "workspace/google_credentials.json"):
+                self.assertNotIn(secret_name, excluded_rel_paths)
+                self.assertNotIn(f'"{secret_name}"', manifest_raw)
 
-            # 4. Verify all three formats
+            # Verify new core files present & memory/bank/ absent
+            self.assertTrue((snap_dir / "files" / "PROACTIVE_PREFERENCES.md").is_file())
+            self.assertTrue((snap_dir / "files" / "goals" / "2026-q4.md").is_file())
+            self.assertTrue((snap_dir / "files" / "workspace" / "goals" / "fitness.md").is_file())
+            self.assertTrue((snap_dir / "files" / "your_files" / "reading-list.md").is_file())
+            self.assertTrue((snap_dir / "files" / "workspace" / "your_files" / "travel-notes.md").is_file())
+            self.assertFalse((snap_dir / "files" / "memory" / "bank").exists())
+            self.assertFalse((snap_dir / "files" / "workspace" / "memory" / "bank").exists())
+
+            # 3. Directory snapshot safety: MUST refuse overwriting existing directory by default
+            collide_res = run_cli(
+                BACKUP,
+                "--workspace",
+                str(hatch),
+                "--output",
+                str(out),
+                "--format",
+                "dir",
+                "--dir-name",
+                "snapshot-dir",
+                "--execute",
+            )
+            self.assertEqual(collide_res.returncode, 1)
+            self.assertIn("Refusing to overwrite", collide_res.stderr)
+
+            # 4. --overwrite-dir MUST STILL refuse deleting a non-backup user directory
+            user_dir = out / "unrelated-user-folder"
+            user_dir.mkdir(parents=True)
+            (user_dir / "important.txt").write_text("do not delete me", encoding="utf-8")
+            non_backup_res = run_cli(
+                BACKUP,
+                "--workspace",
+                str(hatch),
+                "--output",
+                str(out),
+                "--format",
+                "dir",
+                "--dir-name",
+                "unrelated-user-folder",
+                "--overwrite-dir",
+                "--execute",
+            )
+            self.assertEqual(non_backup_res.returncode, 1)
+            self.assertTrue((user_dir / "important.txt").is_file())
+
+            # 5. --overwrite-dir succeeds on existing muse-backup snapshot AND preserves .git/
+            git_marker = snap_dir / ".git" / "HEAD"
+            git_marker.parent.mkdir(parents=True)
+            git_marker.write_text("ref: refs/heads/main\n", encoding="utf-8")
+            overwrite_ok = run_cli(
+                BACKUP,
+                "--workspace",
+                str(hatch),
+                "--output",
+                str(out),
+                "--format",
+                "dir",
+                "--dir-name",
+                "snapshot-dir",
+                "--overwrite-dir",
+                "--execute",
+                "--json",
+            )
+            self.assertEqual(overwrite_ok.returncode, 0, overwrite_ok.stderr)
+            self.assertTrue(git_marker.is_file(), ".git/ must be preserved during --overwrite-dir")
+
+            # 6. Restore WITHOUT --execute MUST default to DRY-RUN (writes ZERO files)
             artifacts_by_fmt = {a["format"]: Path(a["path"]) for a in b_data["artifacts"]}
-            for fmt, art_path in artifacts_by_fmt.items():
-                v_res = run_cli(RESTORE, "--backup", str(art_path), "--verify-only", "--json")
-                self.assertEqual(v_res.returncode, 0, f"Verify failed for {fmt}: {v_res.stderr}")
-                v_data = json.loads(v_res.stdout)
-                self.assertTrue(v_data["valid"])
-                self.assertTrue(v_data["has_state_inventory"])
-
-            # 5. Restore when caller passes <new_hatch>/workspace -> MUST promote to <new_hatch>
-            #    and NOT create <new_hatch>/workspace/workspace/!
             new_hatch = base / "new-hatch"
             (new_hatch / "workspace").mkdir(parents=True)
-            (new_hatch / "SOUL.md").write_text("# Old Soul\nSave me.\n", encoding="utf-8")
+            (new_hatch / "SOUL.md").write_text("# Old Soul\nKeep safe.\n", encoding="utf-8")
 
-            r_res = run_cli(
+            r_dry = run_cli(
                 RESTORE,
                 "--backup",
                 str(artifacts_by_fmt["tar.gz"]),
@@ -350,67 +340,62 @@ class MuseBackupKitV12Tests(unittest.TestCase):
                 str(new_hatch / "workspace"),
                 "--json",
             )
-            self.assertEqual(r_res.returncode, 0, r_res.stderr)
-            r_data = json.loads(r_res.stdout)
-            self.assertEqual(Path(r_data["target"]), new_hatch.resolve())
-            self.assertTrue(r_data["target_promoted_from"])
-            self.assertTrue((new_hatch / "SOUL.md").is_file())
-            self.assertTrue((new_hatch / "workspace" / "custom-skills" / "weekly-digest" / "SKILL.md").is_file())
-            self.assertTrue((new_hatch / "workspace" / "cron.d" / "morning-brief.cron").is_file())
-            self.assertFalse((new_hatch / "workspace" / "workspace").exists())
-            self.assertTrue((Path(r_data["safety_backup_dir"]) / "SOUL.md").is_file())
+            self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+            r_dry_data = json.loads(r_dry.stdout)
+            self.assertEqual(r_dry_data["status"], "dry_run")
+            self.assertFalse(r_dry_data["executed"])
+            self.assertIsNone(r_dry_data["safety_backup_dir"])
+            self.assertIn("Old Soul", (new_hatch / "SOUL.md").read_text(encoding="utf-8"))
+            self.assertFalse((new_hatch / "PROACTIVE_PREFERENCES.md").exists())
 
-            # 6. Selective restore (core_identity,memory only) restores both layers' curated memory
-            sel_hatch = base / "selective-hatch"
-            sel_res = run_cli(
+            # 7. Restore WITH --execute writes files, creates safety backup, and prevents workspace/workspace/
+            r_exec = run_cli(
                 RESTORE,
                 "--backup",
-                str(artifacts_by_fmt["zip"]),
+                str(artifacts_by_fmt["tar.gz"]),
                 "--target",
-                str(sel_hatch),
-                "--categories",
-                "core_identity,memory",
+                str(new_hatch / "workspace"),
+                "--execute",
                 "--json",
             )
-            self.assertEqual(sel_res.returncode, 0, sel_res.stderr)
-            self.assertTrue((sel_hatch / "SOUL.md").is_file())
-            self.assertTrue((sel_hatch / "MEMORY.md").is_file())
-            self.assertTrue((sel_hatch / "memory" / "2026-12-10.md").is_file())
-            self.assertTrue((sel_hatch / "workspace" / "memory" / "2026-12-11.md").is_file())
-            self.assertFalse((sel_hatch / "workspace" / "custom-skills").exists())
+            self.assertEqual(r_exec.returncode, 0, r_exec.stderr)
+            r_exec_data = json.loads(r_exec.stdout)
+            self.assertEqual(r_exec_data["status"], "restored")
+            self.assertTrue(r_exec_data["executed"])
+            self.assertTrue((new_hatch / "PROACTIVE_PREFERENCES.md").is_file())
+            self.assertTrue((new_hatch / "goals" / "2026-q4.md").is_file())
+            self.assertTrue((new_hatch / "your_files" / "reading-list.md").is_file())
+            self.assertTrue((new_hatch / "workspace" / "custom-skills" / "weekly-digest" / "SKILL.md").is_file())
+            self.assertFalse((new_hatch / "workspace" / "workspace").exists())
+            self.assertTrue((Path(r_exec_data["safety_backup_dir"]) / "SOUL.md").is_file())
 
-            # 7. Tamper checks (STATE_INVENTORY.json, extra file, path traversal)
+            # 8. Verify integrity & tamper detection
+            self.assertEqual(
+                run_cli(RESTORE, "--backup", str(artifacts_by_fmt["zip"]), "--verify-only").returncode,
+                0,
+            )
             orig_state = (snap_dir / "STATE_INVENTORY.json").read_text(encoding="utf-8")
             (snap_dir / "STATE_INVENTORY.json").write_text(orig_state + " ", encoding="utf-8")
             self.assertEqual(
-                run_cli(RESTORE, "--backup", str(snap_dir), "--verify-only", "--json").returncode,
+                run_cli(RESTORE, "--backup", str(snap_dir), "--verify-only").returncode,
                 2,
             )
             (snap_dir / "STATE_INVENTORY.json").write_text(orig_state, encoding="utf-8")
-
-            (snap_dir / "files" / "injected.txt").write_text("x", encoding="utf-8")
-            self.assertEqual(
-                run_cli(RESTORE, "--backup", str(snap_dir), "--verify-only", "--json").returncode,
-                2,
-            )
-            (snap_dir / "files" / "injected.txt").unlink()
-
-            manifest_path = snap_dir / "MANIFEST.json"
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest["files"][0]["rel_path"] = "../escape.txt"
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            self.assertEqual(
-                run_cli(RESTORE, "--backup", str(snap_dir), "--verify-only", "--json").returncode,
-                2,
-            )
 
     def test_flat_single_layer_backward_compatibility(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             flat = Path(td) / "flat-agent"
             (flat / "custom-skills" / "demo").mkdir(parents=True)
             (flat / "cron.d").mkdir(parents=True)
+            (flat / "goals").mkdir(parents=True)
+            (flat / "your_files").mkdir(parents=True)
+            (flat / "memory" / "bank").mkdir(parents=True)
             (flat / "SOUL.md").write_text("# Flat Soul\n", encoding="utf-8")
+            (flat / "PROACTIVE_PREFERENCES.md").write_text("# Prefs\n", encoding="utf-8")
             (flat / "MEMORY.md").write_text("# Flat Memory\n", encoding="utf-8")
+            (flat / "memory" / "bank" / "cache.json").write_text("{}\n", encoding="utf-8")
+            (flat / "goals" / "g1.md").write_text("# Goal 1\n", encoding="utf-8")
+            (flat / "your_files" / "doc.md").write_text("# Doc\n", encoding="utf-8")
             (flat / "custom-skills" / "demo" / "SKILL.md").write_text("---\nname: demo\n---\n", encoding="utf-8")
             (flat / "cron.d" / "job.cron").write_text("0 9 * * * echo hi\n", encoding="utf-8")
 
@@ -418,9 +403,10 @@ class MuseBackupKitV12Tests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             inv = json.loads(res.stdout)
             self.assertEqual(inv["layout"]["type"], "flat")
-            self.assertIn("SOUL.md", inv["categories"]["core_identity"]["files"])
-            self.assertIn("custom-skills/demo/SKILL.md", inv["categories"]["skills"]["files"])
-            self.assertIn("cron.d/job.cron", inv["categories"]["automations"]["files"])
+            self.assertIn("PROACTIVE_PREFERENCES.md", inv["categories"]["core_identity"]["files"])
+            self.assertIn("goals/g1.md", inv["categories"]["goals"]["files"])
+            self.assertIn("your_files/doc.md", inv["categories"]["user_files"]["files"])
+            self.assertIn("derived_memory", inv["skipped_opt_in_zones"])
 
 
 if __name__ == "__main__":

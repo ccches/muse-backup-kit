@@ -361,7 +361,7 @@ def inventory_avatars(workspace: Path) -> List[Dict[str, object]]:
     return found
 
 
-def build_state_inventory(workspace: Path, probe_runtime: bool = True) -> Dict[str, object]:
+def build_state_inventory(workspace: Path, probe_runtime: bool = False) -> Dict[str, object]:
     workspace = workspace.resolve()
     layout = detect_layout(workspace)
     spaces = inventory_spaces(workspace)
@@ -475,9 +475,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Disable automatic promotion from <root>/workspace to <root>.",
     )
     parser.add_argument(
+        "--probe-runtime",
+        action="store_true",
+        help="Opt in to read-only OS-level probes (crontab -l, ss/lsof). Off by default.",
+    )
+    parser.add_argument(
         "--skip-runtime-probes",
         action="store_true",
-        help="Skip OS-level probes (crontab/ss/lsof) and inspect workspace files only.",
+        help="Deprecated alias (OS-level probes are already off by default).",
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
@@ -488,7 +493,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    inv = build_state_inventory(workspace, probe_runtime=not args.skip_runtime_probes)
+    probe_runtime = bool(args.probe_runtime) and not bool(args.skip_runtime_probes)
+    inv = build_state_inventory(workspace, probe_runtime=probe_runtime)
     if args.json:
         print(json.dumps(inv, indent=2, ensure_ascii=False))
     else:

@@ -48,7 +48,7 @@ gh repo view <owner>/<repo> --json isPrivate --jq .isPrivate
 **ABORT immediately** if `isPrivate` is `false` or cannot be verified. Do not push personal memory files to a public repository.
 
 ### Sync Procedure
-1. After dry-run approval, generate a clean directory snapshot with `--secret-mode redact`:
+1. After dry-run approval, generate a clean directory snapshot with `--secret-mode redact` (if updating an existing cloned backup repo directly, `--overwrite-dir` replaces old snapshot files only when `MANIFEST.json` exists and preserves `.git/`):
    ```bash
    python3 scripts/backup_muse.py \
      --workspace "<workspace>" \

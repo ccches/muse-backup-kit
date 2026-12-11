@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Verify and safely restore a Meta Muse backup snapshot (.zip, .tar.gz, or directory).
 
-Features:
-- SHA-256 verification against MANIFEST.json
+Safety-first defaults (v1.3):
+- Runs in DRY-RUN preview mode by default; pass --execute to write restored files.
+- SHA-256 verification against MANIFEST.json (including STATE_INVENTORY.json)
 - Path-traversal protection (prevents Zip Slip / Tar Slip)
-- --dry-run preview of created, overwritten, and unchanged files
+- Dual-layer target auto-promotion (prevents accidental workspace/workspace/ nesting)
 - Automatic pre-restore safety backup (.muse-pre-restore-<timestamp>/) before overwriting
-- Optional selective restore by category (--categories core_identity,memory)
+- Optional selective restore by category (--categories core_identity,memory,goals)
 
 Zero external dependencies (Python 3.8+ stdlib only).
 """
@@ -202,7 +203,7 @@ def restore_backup(
     backup_path: Path,
     target_dir: Path,
     categories: Optional[Sequence[str]] = None,
-    dry_run: bool = False,
+    execute: bool = False,
     skip_verify: bool = False,
     safety_backup: bool = True,
     strict_target: bool = False,
@@ -268,7 +269,7 @@ def restore_backup(
                 selected_entries.append((rel_path, data, expected_sha))
 
     safety_dir: Optional[Path] = None
-    if not dry_run:
+    if execute:
         target_root.mkdir(parents=True, exist_ok=True)
         if safety_backup and plan_overwrite:
             stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -290,7 +291,8 @@ def restore_backup(
     out_of_band = state_inv.get("out_of_band_checklist", []) if isinstance(state_inv, dict) else []
 
     result = {
-        "status": "dry_run" if dry_run else "restored",
+        "status": "restored" if execute else "dry_run",
+        "executed": execute,
         "snapshot_id": manifest.get("snapshot_id"),
         "target": str(target_root),
         "target_promoted_from": target_promoted_from,
@@ -311,11 +313,27 @@ def restore_backup(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify and restore a Meta Muse backup snapshot.")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Verify and restore a Meta Muse backup snapshot. "
+            "Runs in DRY-RUN preview mode by default; pass --execute to write files."
+        )
+    )
     parser.add_argument("--backup", required=True, help="Path to backup (.zip, .tar.gz, or directory).")
     parser.add_argument("--target", help="Target workspace directory to restore into.")
     parser.add_argument("--verify-only", action="store_true", help="Only verify MANIFEST.json SHA-256 hashes.")
-    parser.add_argument("--dry-run", action="store_true", help="Preview restore actions without writing.")
+    parser.add_argument(
+        "--execute",
+        "--yes",
+        dest="execute",
+        action="store_true",
+        help="Actually write restored files (default without this flag is dry-run preview).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Explicit dry-run preview (overrides --execute; also the default behavior).",
+    )
     parser.add_argument("--categories", help="Comma-separated categories to restore (e.g. core_identity,memory).")
     parser.add_argument("--skip-verify", action="store_true", help="Skip SHA-256 verification (not recommended).")
     parser.add_argument(
@@ -352,11 +370,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 1
 
         cats = [c.strip() for c in args.categories.split(",") if c.strip()] if args.categories else None
+        execute = bool(args.execute) and not bool(args.dry_run)
         code, result = restore_backup(
             backup_path=backup_path,
             target_dir=Path(args.target),
             categories=cats,
-            dry_run=args.dry_run,
+            execute=execute,
             skip_verify=args.skip_verify,
             safety_backup=not args.no_safety_backup,
             strict_target=args.strict_target,
@@ -373,7 +392,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for err in result.get("verification", {}).get("errors", []):
                 print(f"  ERROR: {err}")
         else:
-            label = "DRY RUN" if args.dry_run else "RESTORE COMPLETE"
+            is_executed = bool(result.get("executed"))
+            label = "RESTORE COMPLETE" if is_executed else "DRY RUN (NO FILES WRITTEN)"
             c = result["counts"]
             print(f"[{label}] {result['snapshot_id']} -> {result['target']}")
             if result.get("target_promoted_from"):
@@ -395,8 +415,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print("Created files:")
                 for p in result["create"][:20]:
                     print(f"  + {p}")
+            if not is_executed:
+                print()
+                print("DRY RUN ONLY — review the plan above and re-run with --execute to restore files.")
             checklist = result.get("out_of_band_checklist") or []
-            if checklist and not args.dry_run:
+            if checklist and is_executed:
                 print()
                 print("Out-of-Band Post-Restore Checklist (from STATE_INVENTORY.json):")
                 for item in checklist:

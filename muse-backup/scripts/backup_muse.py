@@ -41,7 +41,7 @@ from discover_muse import (  # noqa: E402
 )
 from inventory_runtime import build_state_inventory  # noqa: E402
 
-SCHEMA_VERSION = "1.2.0"
+SCHEMA_VERSION = "1.3.0"
 
 # Ordered secret detection rules: (rule_name, regex, group_index_to_redact_or_0_for_full_match)
 SECRET_PATTERNS: List[Tuple[str, re.Pattern[str], int]] = [
@@ -208,14 +208,14 @@ def build_restore_note(manifest: Dict[str, object], state_inventory: Dict[str, o
             "# 1. Verify SHA-256 integrity",
             "python3 scripts/restore_muse.py --backup <this-backup-path> --verify-only",
             "",
-            "# 2. Preview restore without modifying files",
-            "python3 scripts/restore_muse.py --backup <this-backup-path> --target <workspace> --dry-run",
-            "",
-            "# 3. Execute restore (auto-creates .muse-pre-restore-* safety copy)",
+            "# 2. Preview restore (dry-run by default; writes zero files)",
             "python3 scripts/restore_muse.py --backup <this-backup-path> --target <workspace>",
             "",
+            "# 3. Execute restore (requires --execute; auto-creates .muse-pre-restore-* safety copy)",
+            "python3 scripts/restore_muse.py --backup <this-backup-path> --target <workspace> --execute",
+            "",
             "# Optional: restore only persona and curated memory",
-            "python3 scripts/restore_muse.py --backup <this-backup-path> --target <workspace> --categories core_identity,memory",
+            "python3 scripts/restore_muse.py --backup <this-backup-path> --target <workspace> --categories core_identity,memory --execute",
             "```",
             "",
             "After restoring files, review `STATE_INVENTORY.json` to reconnect OAuth connectors, "
@@ -241,9 +241,30 @@ def write_dir_snapshot(
     manifest_bytes: bytes,
     state_bytes: bytes,
     note_bytes: bytes,
+    overwrite_dir: bool = False,
 ) -> Path:
     if dest_dir.exists():
-        shutil.rmtree(dest_dir)
+        if not dest_dir.is_dir():
+            raise FileExistsError(f"Target path exists and is not a directory: {dest_dir}")
+        existing_entries = [p for p in dest_dir.iterdir() if p.name != ".git"]
+        if existing_entries:
+            if not overwrite_dir:
+                raise FileExistsError(
+                    f"Refusing to overwrite non-empty directory: {dest_dir}. "
+                    "Use a fresh --dir-name, remove it manually, or pass --overwrite-dir "
+                    "(only allowed on directories containing an existing muse-backup MANIFEST.json)."
+                )
+            if not (dest_dir / "MANIFEST.json").is_file():
+                raise PermissionError(
+                    f"Refusing --overwrite-dir on {dest_dir}: no existing MANIFEST.json found "
+                    "(safety guard prevents deleting non-backup directories)."
+                )
+            for item in existing_entries:
+                if item.is_dir() and not item.is_symlink():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+
     files_root = dest_dir / "files"
     files_root.mkdir(parents=True, exist_ok=True)
 
@@ -314,7 +335,8 @@ def run_backup(
     extra_exclude_globs: Sequence[str] = (),
     dir_name: Optional[str] = None,
     execute: bool = False,
-    probe_runtime: bool = True,
+    probe_runtime: bool = False,
+    overwrite_dir: bool = False,
     layout: Optional[Dict[str, object]] = None,
 ) -> Tuple[int, Dict[str, object]]:
     cats = list(selected_categories) if selected_categories is not None else resolve_categories(profile=profile)
@@ -403,13 +425,14 @@ def run_backup(
         "security": {
             "secret_mode": secret_mode,
             "excluded_credential_files": len(cred_excluded),
-            "excluded_credential_paths": [e.rel_path for e in cred_excluded],
+            "credential_paths_redacted": True,
             "findings": all_secret_findings,
         },
         "files": manifest_files,
         "excluded": [
             {"rel_path": e.rel_path, "reason": e.reason, "size": e.size}
             for e in excluded
+            if e.reason != "credential_file"
         ],
     }
 
@@ -446,6 +469,7 @@ def run_backup(
                     manifest_bytes,
                     state_bytes,
                     note_bytes,
+                    overwrite_dir=overwrite_dir,
                 )
                 artifacts.append({"format": "dir", "path": str(p)})
             else:
@@ -511,6 +535,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--dir-name", help="Custom folder name when using --format dir.")
     parser.add_argument(
+        "--overwrite-dir",
+        action="store_true",
+        help="Allow replacing an existing muse-backup directory (requires existing MANIFEST.json; preserves .git/).",
+    )
+    parser.add_argument(
         "--secret-mode",
         choices=("redact", "warn", "strict"),
         default=None,
@@ -531,9 +560,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Explicit dry-run preview (overrides --execute; also the default behavior).",
     )
     parser.add_argument(
+        "--probe-runtime",
+        action="store_true",
+        help="Opt in to read-only OS-level probes (crontab -l, ss/lsof) for STATE_INVENTORY.json. Off by default.",
+    )
+    parser.add_argument(
         "--skip-runtime-probes",
         action="store_true",
-        help="Skip OS-level probes (crontab/ss/lsof) when building STATE_INVENTORY.json.",
+        help="Deprecated alias (OS-level probes are already off by default).",
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
@@ -587,22 +621,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     extra_excludes = [str(x) for x in cfg.get("extra_exclude_globs", [])]
 
     execute = bool(args.execute) and not bool(args.dry_run)
+    probe_runtime = bool(args.probe_runtime) and not bool(args.skip_runtime_probes)
 
-    code, result = run_backup(
-        workspace=workspace,
-        output_dir=output_dir,
-        formats=formats,
-        profile=profile if not explicit_cats else "custom",
-        selected_categories=selected_categories,
-        secret_mode=secret_mode,
-        max_file_mb=max_file_mb,
-        extra_include_globs=extra_includes,
-        extra_exclude_globs=extra_excludes,
-        dir_name=args.dir_name,
-        execute=execute,
-        probe_runtime=not args.skip_runtime_probes,
-        layout=layout,
-    )
+    try:
+        code, result = run_backup(
+            workspace=workspace,
+            output_dir=output_dir,
+            formats=formats,
+            profile=profile if not explicit_cats else "custom",
+            selected_categories=selected_categories,
+            secret_mode=secret_mode,
+            max_file_mb=max_file_mb,
+            extra_include_globs=extra_includes,
+            extra_exclude_globs=extra_excludes,
+            dir_name=args.dir_name,
+            execute=execute,
+            probe_runtime=probe_runtime,
+            overwrite_dir=args.overwrite_dir,
+            layout=layout,
+        )
+    except (FileExistsError, PermissionError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))

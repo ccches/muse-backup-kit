@@ -12,7 +12,7 @@ description: >-
 license: MIT
 metadata:
   author: ccches
-  version: "1.2.0"
+  version: "1.3.0"
   compatibility: "Meta Muse Secure VM (dual-layer /home/hatch + workspace/ & flat layouts), Python 3.8+ stdlib only"
 ---
 
@@ -42,18 +42,20 @@ By default (`--profile core`), only clean, portable core agent state is included
 
 | Zone | Default? | What It Covers (Layer 1 & `workspace/` Layer 2) |
 | :--- | :--- | :--- |
-| `core_identity` | **Core (Included)** | `SOUL.md`, `IDENTITY.md`, `USER.md`, `AGENTS.md`, `TOOLS.md`, `HEARTBEAT.md`, `BOOTSTRAP.md` |
-| `memory` | **Core (Included)** | `MEMORY.md` and human-authored markdown logs under `memory/`, `workspace/memory/`, `journal/`, `notes/` |
+| `core_identity` | **Core (Included)** | `SOUL.md`, `IDENTITY.md`, `USER.md`, `PROACTIVE_PREFERENCES.md`, `AGENTS.md`, `TOOLS.md`, `HEARTBEAT.md`, `BOOTSTRAP.md` |
+| `memory` | **Core (Included)** | `MEMORY.md` and human-authored markdown logs under `memory/`, `workspace/memory/`, `journal/`, `notes/` (excludes `memory/bank/` & `derived/`) |
+| `goals` | **Core (Included)** | `goals/`, `workspace/goals/` |
+| `user_files` | **Core (Included)** | `your_files/`, `workspace/your_files/` |
 | `skills` | **Core (Included)** | `custom-skills/`, `workspace/custom-skills/`, `skills/`, `.agents/skills/`, `.muse/skills/` |
 | `connectors` | **Core (Included)** | `custom-connectors/`, `workspace/custom-connectors/`, `connectors/` |
 | `automations` | **Core (Included)** | `cron.d/`, `workspace/cron.d/`, `routines/`, `automations/`, `cron/`, `schedules/`, `workflows/`, `hooks/` |
 | `configs` | **Core (Included)** | Non-secret config files under `config/`, `.agents/rules/`, top-level JSON/YAML/TOML |
-| `derived_memory` | Opt-in (`--include`) | Derived memory caches/indexes/embeddings (`memory/derived/`, `workspace/memory/derived/`, `memory/index/`, `*.faiss`, `memory.db`) |
+| `derived_memory` | Opt-in (`--include`) | Derived memory banks, caches, indexes & embeddings (`memory/bank/`, `memory/derived/`, `workspace/memory/bank/`, `memory/index/`, `*.faiss`, `memory.db`) |
 | `spaces_code` | Opt-in (`--include`) | Muse Spaces source code (`ts-spaces/`, `workspace/ts-spaces/`, `spaces/`) excluding databases & build caches |
 | `spaces_data` | Opt-in (`--include`) | Space databases & runtime data (`app.db`, `*.sqlite*`, `ts-spaces/*/data/`) |
 | `workspace_files` | Opt-in (`--include`) | Other miscellaneous workspace files/scripts |
 
-**Always excluded (security & home hygiene):** `.env`, `api-key*`, `api_key*`, `*.pem`, `*.key`, `id_rsa*`, `*credential*`, `secret*`, `token*`, shell histories (`.bash_history`, `.zsh_history`), OS/toolchain dot-dirs (`.ssh/`, `.npm/`, `.local/`, `.nvm/`, `.cargo/`, `.cache/`), `node_modules/`, `__pycache__/`, `.venv/`, `.git/`, `.next/`, `dist/`, lockfiles, and previous backup archives.
+**Always excluded (security & home hygiene):** `.env`, `api-key*`, `api_key*`, `*.pem`, `*.key`, `id_rsa*`, `*credential*`, `secret*`, `token*` (only aggregate count is logged — **credential file paths are never written to `MANIFEST.json`**), shell histories (`.bash_history`, `.zsh_history`), OS/toolchain dot-dirs (`.ssh/`, `.npm/`, `.local/`, `.nvm/`, `.cargo/`, `.cache/`), `node_modules/`, `__pycache__/`, `.venv/`, `.git/`, `.next/`, `dist/`, lockfiles, and previous backup archives.
 
 ---
 
@@ -136,23 +138,25 @@ Read [references/restore-guide.md](./references/restore-guide.md) before restori
    ```bash
    python3 scripts/restore_muse.py --backup "<backup-path>" --verify-only
    ```
-2. **Dry-run against target workspace**:
-   ```bash
-   python3 scripts/restore_muse.py --backup "<backup-path>" --target "<target-workspace>" --dry-run
-   ```
-3. **Confirm with the user** before overwriting any existing files.
-4. **Execute restore** (automatically saves overwritten originals into `.muse-pre-restore-<timestamp>/`):
+2. **Dry-run against target workspace** (`restore_muse.py` defaults to dry-run; writes zero files):
    ```bash
    python3 scripts/restore_muse.py --backup "<backup-path>" --target "<target-workspace>"
    ```
-   Use `--categories core_identity,memory` for selective persona/memory-only restore.
+3. **Confirm with the user** before overwriting any existing files.
+4. **Execute restore** (requires `--execute`; automatically saves overwritten originals into `.muse-pre-restore-<timestamp>/`):
+   ```bash
+   python3 scripts/restore_muse.py --backup "<backup-path>" --target "<target-workspace>" --execute
+   ```
+   Use `--categories core_identity,memory,goals` for selective persona/memory/goals-only restore.
 5. **Review `STATE_INVENTORY.json`** with the user to handle out-of-band items (Muse UI avatar/voice, OAuth Connectors, excluded secrets, re-registering cron/loops, and restarting Space servers).
 
 ---
 
 ## Safety Guardrails
 
-- **Approval gate first**: Never pass `--execute` until the user has reviewed the dry-run scope (or explicitly requested unattended scheduled backup via a saved config).
+- **Approval gate on both backup and restore**: Both `backup_muse.py` and `restore_muse.py` default to dry-run. Never pass `--execute` until the user has reviewed the dry-run plan (or explicitly requested unattended scheduled backup via a saved config).
+- **No silent directory deletion**: `--format dir` refuses to overwrite existing non-empty directories unless `--overwrite-dir` is explicitly passed AND the target already contains a `MANIFEST.json` (while preserving `.git/`).
+- **Minimal-footprint probing**: OS-level probes (`crontab -l`, `ss`/`lsof`) are off by default; only pass `--probe-runtime` if the user wants live socket/crontab capture.
 - **Never modify source files** during backup; redaction applies strictly to the copied payload.
 - **Never push to a public GitHub repository** — `MEMORY.md` and `USER.md` contain personal data even after secret redaction. Always verify `isPrivate == true`.
-- **Never echo raw secret values** in chat output, logs, or commit messages.
+- **Never echo raw secret values or leak excluded credential paths** in manifests, chat output, logs, or commit messages.
