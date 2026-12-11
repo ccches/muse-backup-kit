@@ -99,6 +99,7 @@ def build_dual_layer_muse_home(root: Path) -> None:
         "workspace/ts-spaces/habit-tracker/index.tsx": "export default function App() { return null; }\n",
         "workspace/ts-spaces/habit-tracker/app.db": "SQLite format 3 fake db content",
         "workspace/ts-spaces/habit-tracker/node_modules/react/index.js": "module.exports = {};\n",
+        "workspace/ts-spaces/.proposals/draft-space/index.tsx": "export default 1;\n",
         "workspace/assets/avatar.png": "fakepngbytes",
         "workspace/scratch_helper.py": "print('helper')\n",
         # Layer-2 credentials & template
@@ -507,6 +508,7 @@ class MuseBackupKitV13Tests(unittest.TestCase):
                 str(out),
                 "--secret-mode",
                 "strict",
+                "--allow-flat",
                 "--execute",
                 "--json",
             )
@@ -632,7 +634,14 @@ class MuseBackupKitV13Tests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1. Strict mode MUST catch Cookie: session=<val>, Set-Cookie, bare session=, and Bearer
+            # 1. Flat layout in strict mode MUST be rejected (exit 5) unless --allow-flat is passed
+            flat_strict = run_cli(
+                BACKUP, "--workspace", str(ws), "--output", str(out), "--secret-mode", "strict", "--json"
+            )
+            self.assertEqual(flat_strict.returncode, 5)
+            self.assertEqual(json.loads(flat_strict.stdout)["status"], "aborted_flat_layout_in_strict")
+
+            # 2. With --allow-flat, strict mode catches Cookie: session=, Set-Cookie, bare session=, Bearer
             #    AND MUST NOT double-count overlapping rules on the same line (4 lines -> exactly 4 findings!)
             strict_res = run_cli(
                 BACKUP,
@@ -642,6 +651,7 @@ class MuseBackupKitV13Tests(unittest.TestCase):
                 str(out),
                 "--secret-mode",
                 "strict",
+                "--allow-flat",
                 "--json",
             )
             self.assertEqual(strict_res.returncode, 2)
@@ -652,13 +662,12 @@ class MuseBackupKitV13Tests(unittest.TestCase):
             self.assertEqual(rules_hit.count("BEARER_TOKEN"), 0)
             self.assertEqual(rules_hit.count("COOKIE_SESSION"), 2)
             self.assertEqual(rules_hit.count("SESSION_COOKIE_KV"), 1)
-            # Masked context present and NEVER contains raw secret values
             for f in s_data["secret_findings"]:
                 self.assertIn("***", f["masked_context"])
                 for raw_v in (cookie_val, set_cookie_val, bare_sess_val, bearer_val):
                     self.assertNotIn(raw_v, f["masked_context"])
 
-            # 2. Redact mode MUST redact all 4 cookie/session/bearer secrets cleanly + warn on flat layout
+            # 3. Redact mode redacts all 4 secrets cleanly + warns on flat layout + UTC 'Z' snapshot ID
             red_res = run_cli(
                 BACKUP,
                 "--workspace",
@@ -666,7 +675,7 @@ class MuseBackupKitV13Tests(unittest.TestCase):
                 "--output",
                 str(out),
                 "--format",
-                "dir",
+                "zip,dir",
                 "--dir-name",
                 "redacted-flat",
                 "--secret-mode",
@@ -676,36 +685,46 @@ class MuseBackupKitV13Tests(unittest.TestCase):
             )
             self.assertEqual(red_res.returncode, 0, red_res.stderr)
             r_data = json.loads(red_res.stdout)
+            self.assertTrue(r_data["snapshot_id"].endswith("Z"))
             self.assertTrue(any("Single-layer (flat)" in w for w in r_data["warnings"]))
             backed_mem = (out / "redacted-flat" / "files" / "MEMORY.md").read_text(encoding="utf-8")
             for raw_v in (cookie_val, set_cookie_val, bare_sess_val, bearer_val):
                 self.assertNotIn(raw_v, backed_mem)
 
-            # 3. Strict exemptions: inline marker + .muse-backup-allowlist.json + --allow-secret-path
+            # 4. Strict exemptions hardening:
+            #    - Source-embedded inline marker & .muse-backup-allowlist.json IGNORED by default!
+            #    - External --secret-allowlist with line_sha256 content binding works & emits loud WARNING!
             spec_ws = base / "spec-muse"
             (spec_ws / "your_files").mkdir(parents=True)
+            (spec_ws / "workspace" / "custom-skills").mkdir(parents=True)
             (spec_ws / "SOUL.md").write_text("# Soul\n", encoding="utf-8")
             (spec_ws / "MEMORY.md").write_text(
-                f"Authorization: Bearer {bearer_val} <!-- muse-backup: allow-secret -->\n",
+                f"Authorization: Bearer {bearer_val} <!-- muse-backup: allow-secret[BEARER_HEADER] -->\n",
                 encoding="utf-8",
             )
+            line1 = f"| Cookie | Cookie: session={cookie_val} |"
+            line2 = f"| Bearer | Authorization: Bearer {bearer_val} |"
             (spec_ws / "your_files" / "secret-spec.md").write_text(
-                f"| Cookie | Cookie: session={cookie_val} |\n"
-                f"| Bearer | Authorization: Bearer {bearer_val} |\n",
+                f"{line1}\n{line2}\n",
+                encoding="utf-8",
+            )
+            # Drop a source-root allowlist that MUST be ignored unless --trust-source-exemptions is passed
+            (spec_ws / ".muse-backup-allowlist.json").write_text(
+                json.dumps({"paths": [{"glob": "your_files/secret-spec.md", "reason": "untrusted source"}]}),
                 encoding="utf-8",
             )
 
-            # Without allowlist, secret-spec.md blocks strict mode (while MEMORY.md inline marker is exempted)
-            blocked = run_cli(
+            # Without --trust-source-exemptions, BOTH inline marker AND source-root allowlist are IGNORED (3 findings!)
+            blocked_default = run_cli(
                 BACKUP, "--workspace", str(spec_ws), "--output", str(out), "--secret-mode", "strict", "--json"
             )
-            self.assertEqual(blocked.returncode, 2)
-            b_json = json.loads(blocked.stdout)
-            self.assertEqual(len(b_json["secret_findings"]), 2)
-            self.assertEqual(len(b_json["exempted_findings"]), 1)
+            self.assertEqual(blocked_default.returncode, 2)
+            bd_json = json.loads(blocked_default.stdout)
+            self.assertEqual(len(bd_json["secret_findings"]), 3)
+            self.assertEqual(len(bd_json["exempted_findings"]), 0)
 
-            # With --allow-secret-path, strict mode SUCCEEDS and logs all 3 audited exemptions!
-            unblocked = run_cli(
+            # With --trust-source-exemptions, both inline marker & source-root allowlist activate + loud WARNING
+            trusted = run_cli(
                 BACKUP,
                 "--workspace",
                 str(spec_ws),
@@ -713,63 +732,196 @@ class MuseBackupKitV13Tests(unittest.TestCase):
                 str(out),
                 "--secret-mode",
                 "strict",
-                "--allow-secret-path",
-                "your_files/secret-spec.md",
+                "--trust-source-exemptions",
+                "--format",
+                "dir",
+                "--dir-name",
+                "trusted-snap",
+                "--execute",
                 "--json",
             )
-            self.assertEqual(unblocked.returncode, 0, unblocked.stderr)
-            u_json = json.loads(unblocked.stdout)
-            self.assertEqual(len(u_json["security"]["findings"]), 0)
-            self.assertEqual(len(u_json["security"]["exempted_findings"]), 3)
+            self.assertEqual(trusted.returncode, 0, trusted.stderr)
+            t_json = json.loads(trusted.stdout)
+            self.assertEqual(len(t_json["security"]["exempted_findings"]), 3)
+            self.assertTrue(any("EXEMPTED" in w for w in t_json["warnings"]))
+            # .muse-backup-allowlist.json itself MUST NOT be backed up into files/
+            self.assertFalse((out / "trusted-snap" / "files" / ".muse-backup-allowlist.json").exists())
 
-            # With auto-loaded .muse-backup-allowlist.json (line-level exemption), strict mode ALSO succeeds
-            (spec_ws / ".muse-backup-allowlist.json").write_text(
+            # External allowlist: bare filename glob 'secret-spec.md' MUST NOT exempt 'your_files/secret-spec.md'
+            bare_allow = base / "bare-allow.json"
+            bare_allow.write_text(
+                json.dumps({"paths": [{"glob": "secret-spec.md", "reason": "bare name"}]}),
+                encoding="utf-8",
+            )
+            bare_res = run_cli(
+                BACKUP,
+                "--workspace",
+                str(spec_ws),
+                "--output",
+                str(out),
+                "--secret-mode",
+                "strict",
+                "--secret-allowlist",
+                str(bare_allow),
+                "--json",
+            )
+            self.assertEqual(bare_res.returncode, 2)
+
+            # External allowlist with line_sha256 binding: matches exact content, fails if line drifts!
+            import hashlib
+
+            line1_sha = hashlib.sha256(line1.strip().encode("utf-8")).hexdigest()[:12]
+            line2_sha = hashlib.sha256(line2.strip().encode("utf-8")).hexdigest()[:12]
+            ext_allow = base / "ext-allow.json"
+            ext_allow.write_text(
                 json.dumps(
                     {
                         "path_lines": [
                             {
                                 "rel_path": "your_files/secret-spec.md",
-                                "lines": [1, 2],
-                                "reason": "regex specification table examples",
-                            }
+                                "lines": [1],
+                                "rules": ["COOKIE_SESSION"],
+                                "line_sha256": line1_sha,
+                                "reason": "pinned line 1",
+                            },
+                            {
+                                "rel_path": "your_files/secret-spec.md",
+                                "lines": [2],
+                                "rules": ["BEARER_HEADER"],
+                                "line_sha256": line2_sha,
+                                "reason": "pinned line 2",
+                            },
                         ]
                     }
                 ),
                 encoding="utf-8",
             )
-            auto_unblocked = run_cli(
-                BACKUP, "--workspace", str(spec_ws), "--output", str(out), "--secret-mode", "strict", "--json"
-            )
-            self.assertEqual(auto_unblocked.returncode, 0, auto_unblocked.stderr)
-            self.assertEqual(len(json.loads(auto_unblocked.stdout)["security"]["exempted_findings"]), 3)
-
-            # 4. HANDOVER.md completeness validation: empty stub -> exit 4; --require-handover -> exit 4
-            stub_ho = base / "empty-handover.md"
-            stub_ho.write_text("# Handover\nTODO\n", encoding="utf-8")
-            stub_res = run_cli(
+            # Reset MEMORY.md to clean text so only secret-spec.md is tested via external allowlist
+            (spec_ws / "MEMORY.md").write_text("# Memory\nClean notes.\n", encoding="utf-8")
+            pinned_ok = run_cli(
                 BACKUP,
                 "--workspace",
                 str(spec_ws),
+                "--output",
+                str(out),
+                "--secret-mode",
+                "strict",
+                "--secret-allowlist",
+                str(ext_allow),
+                "--json",
+            )
+            self.assertEqual(pinned_ok.returncode, 0, pinned_ok.stderr)
+            self.assertEqual(len(json.loads(pinned_ok.stdout)["security"]["exempted_findings"]), 2)
+
+            # Simulate line drift (replace line 1 with a new real secret) -> line_sha256 rejects exemption!
+            (spec_ws / "your_files" / "secret-spec.md").write_text(
+                f"| Cookie | Cookie: session=DRIFTED_REAL_SECRET_999 |\n{line2}\n",
+                encoding="utf-8",
+            )
+            drifted_fail = run_cli(
+                BACKUP,
+                "--workspace",
+                str(spec_ws),
+                "--output",
+                str(out),
+                "--secret-mode",
+                "strict",
+                "--secret-allowlist",
+                str(ext_allow),
+                "--json",
+            )
+            self.assertEqual(drifted_fail.returncode, 2)
+
+            # 5. Multi-secret same-line masked_context MUST mask ALL secrets on that line (zero plaintext leak!)
+            multi_ws = base / "multi-secret"
+            (multi_ws / "workspace" / "custom-skills").mkdir(parents=True)
+            (multi_ws / "SOUL.md").write_text("# Soul\n", encoding="utf-8")
+            sec_a = "MultiLineTokenA_99887766"
+            sec_b = "MultiLinePassB_55443322"
+            (multi_ws / "MEMORY.md").write_text(
+                f"token: {sec_a}; password = {sec_b}\n",
+                encoding="utf-8",
+            )
+            multi_cli = run_cli(
+                BACKUP, "--workspace", str(multi_ws), "--output", str(out), "--secret-mode", "strict"
+            )
+            self.assertEqual(multi_cli.returncode, 2)
+            self.assertNotIn(sec_a, multi_cli.stdout)
+            self.assertNotIn(sec_b, multi_cli.stdout)
+            multi_json = run_cli(
+                BACKUP, "--workspace", str(multi_ws), "--output", str(out), "--secret-mode", "strict", "--json"
+            )
+            self.assertEqual(multi_json.returncode, 2)
+            self.assertNotIn(sec_a, multi_json.stdout)
+            self.assertNotIn(sec_b, multi_json.stdout)
+
+            # 6. HANDOVER.md substantive validation + restore writes HANDOVER.md to target root
+            keyword_stuffed = base / "fake-handover.md"
+            keyword_stuffed.write_text(
+                "identity priority conflict cron spaces todo oauth " * 4 + "\n",
+                encoding="utf-8",
+            )
+            ks_res = run_cli(
+                BACKUP,
+                "--workspace",
+                str(multi_ws),
                 "--output",
                 str(out),
                 "--handover",
-                str(stub_ho),
+                str(keyword_stuffed),
                 "--json",
             )
-            self.assertEqual(stub_res.returncode, 4)
-            self.assertEqual(json.loads(stub_res.stdout)["status"], "aborted_invalid_handover")
+            self.assertEqual(ks_res.returncode, 4)
+            self.assertEqual(json.loads(ks_res.stdout)["status"], "aborted_invalid_handover")
 
-            req_res = run_cli(
+            # Clean real handover -> backup -> restore MUST write <target>/HANDOVER.md!
+            (multi_ws / "MEMORY.md").write_text("# Memory\nClean.\n", encoding="utf-8")
+            real_ho = base / "real-handover.md"
+            real_ho.write_text(
+                "# Muse Runtime Handover\n\n"
+                "## Identity & Avatar\n"
+                "Preferred operator name is Alex (Asia/Shanghai), assistant voice set in Muse UI.\n\n"
+                "## Priority & Conflict Rule\n"
+                "When older GOAL.md conflicts with MEMORY.md, treat MEMORY.md as authoritative.\n\n"
+                "## Cron Schedules\n"
+                "morning-brief runs daily at 08:00 Asia/Shanghai and posts to inbox.\n\n"
+                "## Spaces Purpose\n"
+                "habit-tracker tracks daily check-ins inside app.db (not in core backup).\n\n"
+                "## To-Do Snapshot\n"
+                "Finish v1.7 release and run real restore verification.\n\n"
+                "## OAuth & Credentials\n"
+                "Reconnect Google Drive and Gmail OAuth; restore API keys from vault.\n",
+                encoding="utf-8",
+            )
+            ho_bak = run_cli(
                 BACKUP,
                 "--workspace",
-                str(spec_ws),
+                str(multi_ws),
                 "--output",
                 str(out),
+                "--format",
+                "zip",
+                "--handover",
+                str(real_ho),
                 "--require-handover",
+                "--execute",
                 "--json",
             )
-            self.assertEqual(req_res.returncode, 4)
-            self.assertEqual(json.loads(req_res.stdout)["status"], "aborted_missing_handover")
+            self.assertEqual(ho_bak.returncode, 0, ho_bak.stderr)
+            ho_bak_data = json.loads(ho_bak.stdout)
+            self.assertTrue(ho_bak_data["handover_validation"]["valid"])
+            ho_zip = Path(ho_bak_data["artifacts"][0]["path"])
+            self.assertTrue(ho_zip.name.endswith("Z.zip"))
+
+            restored_home = base / "restored-with-handover"
+            ho_res = run_cli(
+                RESTORE, "--backup", str(ho_zip), "--target", str(restored_home), "--execute", "--json"
+            )
+            self.assertEqual(ho_res.returncode, 0, ho_res.stderr)
+            ho_res_data = json.loads(ho_res.stdout)
+            self.assertEqual(ho_res_data["handover_restore_action"], "create")
+            self.assertTrue((restored_home / "HANDOVER.md").is_file())
+            self.assertIn("MEMORY.md as authoritative", (restored_home / "HANDOVER.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

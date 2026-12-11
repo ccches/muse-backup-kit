@@ -112,7 +112,12 @@ def inventory_spaces(workspace: Path) -> List[Dict[str, object]]:
             if not root.is_dir() or root.is_symlink():
                 continue
             for entry in sorted(root.iterdir()):
-                if not entry.is_dir() or entry.is_symlink() or entry.name in EXCLUDED_DIRS:
+                if (
+                    not entry.is_dir()
+                    or entry.is_symlink()
+                    or entry.name.startswith(".")
+                    or entry.name in EXCLUDED_DIRS
+                ):
                     continue
                 rel_space_root = f"{prefix}{folder_name}/{entry.name}"
                 if rel_space_root in seen_roots:

@@ -229,6 +229,7 @@ def restore_backup(
     skip_verify: bool = False,
     safety_backup: bool = True,
     strict_target: bool = False,
+    restore_handover: bool = True,
 ) -> Tuple[int, Dict[str, object]]:
     reader = BackupReader(backup_path)
     manifest = reader.read_manifest()
@@ -290,6 +291,31 @@ def restore_backup(
                 plan_overwrite.append(rel_path)
                 selected_entries.append((rel_path, data, expected_sha))
 
+    # Also restore bundled HANDOVER.md to <target>/HANDOVER.md unless disabled
+    handover_bytes = reader.read_entry_bytes("HANDOVER.md")
+    should_restore_handover = (
+        restore_handover
+        and handover_bytes is not None
+        and (allowed_cats is None or "handover" in allowed_cats or "core_identity" in allowed_cats)
+        and all(e.get("rel_path") != "HANDOVER.md" for e in manifest.get("files", []))
+    )
+    handover_status: Optional[str] = None
+    if should_restore_handover and handover_bytes is not None:
+        ho_sha = str(manifest.get("handover_sha256") or sha256_bytes(handover_bytes))
+        ho_dest = target_root / "HANDOVER.md"
+        if not ho_dest.exists():
+            plan_create.append("HANDOVER.md")
+            selected_entries.append(("HANDOVER.md", handover_bytes, ho_sha))
+            handover_status = "create"
+        else:
+            if sha256_bytes(ho_dest.read_bytes()) == ho_sha:
+                plan_unchanged.append("HANDOVER.md")
+                handover_status = "unchanged"
+            else:
+                plan_overwrite.append("HANDOVER.md")
+                selected_entries.append(("HANDOVER.md", handover_bytes, ho_sha))
+                handover_status = "overwrite"
+
     safety_dir: Optional[Path] = None
     if execute:
         target_root.mkdir(parents=True, exist_ok=True)
@@ -318,6 +344,7 @@ def restore_backup(
         "snapshot_id": manifest.get("snapshot_id"),
         "target": str(target_root),
         "target_promoted_from": target_promoted_from,
+        "handover_restore_action": handover_status,
         "verification": verify_report,
         "safety_backup_dir": str(safety_dir) if safety_dir else None,
         "counts": {
@@ -402,6 +429,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Disable automatic target promotion when restoring a dual-layer backup into a workspace/ path.",
     )
+    parser.add_argument(
+        "--no-restore-handover",
+        action="store_true",
+        help="Do not write bundled HANDOVER.md into the target root directory.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
@@ -453,6 +485,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             skip_verify=args.skip_verify,
             safety_backup=not args.no_safety_backup,
             strict_target=args.strict_target,
+            restore_handover=not args.no_restore_handover,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

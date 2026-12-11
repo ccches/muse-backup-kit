@@ -1,6 +1,6 @@
 # Muse Backup Kit (`muse-backup-kit`)
 
-一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **核心状态安全备份、校验与恢复工具包**（`v1.6.0`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
+一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **核心状态安全备份、校验与恢复工具包**（`v1.7.0`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
 
 > **重要范围说明（先看这一条，避免误解）**
 > 本工具默认采用 **`--profile core`（核心包）**，**不是盲目全盘打包**：
@@ -46,9 +46,9 @@ python3 /tmp/muse-backup-kit/muse-backup/scripts/restore_muse.py --backup ./muse
 * **严格隐私与全规则 + 二进制秘密扫描（含审计级白名单）**：
   * 每文件 SHA-256 校验 + `STATE_INVENTORY.json` / `tools/restore_muse.py` / `HANDOVER.md` 校验 + 额外文件检测 + 路径穿越防护。
   * 文本内联密钥扫描覆盖云/AI/Git Token、PEM 私钥、`Authorization: Bearer`、JWT、URL 内嵌凭证、Cookie/Session（含首项 `Cookie: session=<值>`）、裸 `token:`/`secret:`、≥8 位密码、中文「密码/密钥/令牌：…」并按 span 去重（同一行不重复计数）；同时支持**二进制字节级扫描**（`redact` 模式自动隔离排除含秘密的二进制文件，`strict` 模式中止）。
-  * **`strict` 误报白名单机制**：支持行内注释 `muse-backup: allow-secret`、`.muse-backup-allowlist.json` / `--secret-allowlist`（路径 glob / 规则限定 / 精确行号）及 `--allow-secret-path`，所有豁免均记入 `security.exempted_findings` 可审计；`strict` 中止时打印脱敏上下文片段（值替换为 `***`）。
-  * 空包保护（0 文件拒绝，退出码 3）、单层布局告警、0 core 文件告警、超大文件（>25MB）显式点名；同秒重跑 `.zip`/`.tar.gz` 自动追加 `-01` 序号防覆盖。
-  * 每个备份包**离线自包含**内嵌 `tools/restore_muse.py`，并支持 `--handover HANDOVER.md`（内置 6 大语义章节完整性校验，拒绝空壳交接页，可选 `--require-handover` 强制开启）。
+  * **`strict` 误报白名单机制（防源内绕过）**：推荐由操作者传入外部 `--secret-allowlist /tmp/allowlist.json`（支持完整相对路径 glob、规则限定与 `line_sha256` 内容指纹防漂移）或 `--allow-secret-path`；源目录内的行内注释 `muse-backup: allow-secret[RULE]` 与 `.muse-backup-allowlist.json` **默认不信任**（需显式 `--trust-source-exemptions`），且 `.muse-backup-allowlist.json` 本身不入包；所有豁免均在 `warnings[]` 与 CLI 醒目点名；`strict` 中止时对整行所有秘密同时遮罩为 `***`。
+  * 空包保护（0 文件拒绝，退出码 3）、`strict` 单层拒绝（退出码 5，确为单层可加 `--allow-flat`）、0 core 文件告警、超大文件（>25MB）显式点名；快照文件名带 UTC `Z` 标记（`muse-backup-YYYYMMDD-HHMMSSZ.zip`），同秒重跑自动追加 `-01` 序号防覆盖。
+  * 每个备份包**离线自包含**内嵌 `tools/restore_muse.py`，并支持 `--handover HANDOVER.md`（实质内容校验：要求 6 大章节结构化标题且每节有实质正文，拒绝关键词糊弄，恢复时自动将 `HANDOVER.md` 落盘到目标根目录）。
   * OS 级运行时探针（`crontab -l`、`ss`/`lsof`）默认关闭，迁移交接时按需 `--probe-runtime` 开启。
 * **安全边界与已知限制（透明声明）**：
   * **无签名哈希威胁模型**：`MANIFEST.json` 的 SHA-256 哈希用于防意外损坏、截断和单边篡改，**不防御**同时改写文件与 `MANIFEST.json` 的主动攻击；如需上传到不可信位置，请先用 GPG/age 外部加密签名。

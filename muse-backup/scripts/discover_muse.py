@@ -296,6 +296,7 @@ JUNK_FILE_GLOBS = (
     "muse-backup-*.zip",
     "muse-backup-*.tar.gz",
     "muse-backup-*.tgz",
+    ".muse-backup-allowlist.json",
     # Shell / home history and runtime dotfiles
     ".bash_history",
     ".zsh_history",
