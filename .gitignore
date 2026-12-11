@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local test / backup outputs
+*.zip
+*.tar.gz
+backups/
+.muse-pre-restore-*/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,35 @@
+{
+  "workspace": "",
+  "output_dir": "./muse-backups",
+  "formats": ["zip"],
+  "secret_mode": "redact",
+  "max_file_mb": 25,
+  "include_categories": [
+    "core_identity",
+    "memory",
+    "skills",
+    "automations",
+    "configs",
+    "workspace_files"
+  ],
+  "extra_include_globs": [],
+  "extra_exclude_globs": [
+    "*.mp4",
+    "*.mov",
+    "*.sqlite-wal",
+    "*.sqlite-shm"
+  ],
+  "destinations": {
+    "github": {
+      "enabled": false,
+      "repo": "your-username/muse-private-backup",
+      "branch": "main",
+      "require_private": true
+    },
+    "cloud_connector": {
+      "enabled": false,
+      "provider": "google_drive",
+      "folder_name": "Muse Backups"
+    }
+  }
+}

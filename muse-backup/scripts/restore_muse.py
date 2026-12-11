@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Verify and safely restore a Meta Muse backup snapshot (.zip, .tar.gz, or directory).
+
+Features:
+- SHA-256 verification against MANIFEST.json
+- Path-traversal protection (prevents Zip Slip / Tar Slip)
+- --dry-run preview of created, overwritten, and unchanged files
+- Automatic pre-restore safety backup (.muse-pre-restore-<timestamp>/) before overwriting
+- Optional selective restore by category (--categories core_identity,memory)
+
+Zero external dependencies (Python 3.8+ stdlib only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tarfile
+import zipfile
+from pathlib import Path, PurePosixPath
+from typing import Dict, List, Optional, Sequence, Tuple
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def validate_safe_rel_path(rel_path: str) -> PurePosixPath:
+    """Ensure rel_path is a clean relative POSIX path with no traversal or drive prefix."""
+    if not rel_path or rel_path.startswith("/") or rel_path.startswith("\\"):
+        raise ValueError(f"Unsafe absolute path in manifest: {rel_path!r}")
+    if "\\" in rel_path:
+        raise ValueError(f"Non-POSIX path separator in manifest: {rel_path!r}")
+    p = PurePosixPath(rel_path)
+    if p.is_absolute() or ":" in p.parts[0]:
+        raise ValueError(f"Unsafe drive/absolute path in manifest: {rel_path!r}")
+    if any(part in ("", ".", "..") for part in p.parts):
+        raise ValueError(f"Path traversal component in manifest: {rel_path!r}")
+    return p
+
+
+class BackupReader:
+    """Unified read-only interface for .zip, .tar.gz, and directory backups."""
+
+    def __init__(self, backup_path: Path):
+        self.backup_path = backup_path.resolve()
+        if not self.backup_path.exists():
+            raise FileNotFoundError(f"Backup not found: {self.backup_path}")
+        self.kind = self._detect_kind()
+        self._entries: Dict[str, bytes] = {}
+        self._load_all()
+
+    def _detect_kind(self) -> str:
+        if self.backup_path.is_dir():
+            return "dir"
+        name = self.backup_path.name.lower()
+        if name.endswith(".zip"):
+            return "zip"
+        if name.endswith(".tar.gz") or name.endswith(".tgz"):
+            return "tar.gz"
+        if zipfile.is_zipfile(self.backup_path):
+            return "zip"
+        if tarfile.is_tarfile(self.backup_path):
+            return "tar.gz"
+        raise ValueError(f"Unsupported backup format: {self.backup_path}")
+
+    def _strip_optional_wrapper(self, raw_map: Dict[str, bytes]) -> Dict[str, bytes]:
+        if "MANIFEST.json" in raw_map:
+            return raw_map
+        # Support backups wrapped in a single top-level directory
+        prefixes = {k.split("/", 1)[0] for k in raw_map if "/" in k}
+        if len(prefixes) == 1:
+            prefix = next(iter(prefixes)) + "/"
+            stripped = {k[len(prefix) :]: v for k, v in raw_map.items() if k.startswith(prefix)}
+            if "MANIFEST.json" in stripped:
+                return stripped
+        return raw_map
+
+    def _load_all(self) -> None:
+        raw_map: Dict[str, bytes] = {}
+        if self.kind == "dir":
+            for root, _, files in os.walk(self.backup_path, followlinks=False):
+                root_p = Path(root)
+                # Ignore .git directory when restoring directly from a cloned backup repo
+                if ".git" in root_p.relative_to(self.backup_path).parts:
+                    continue
+                for fname in files:
+                    fpath = root_p / fname
+                    if fpath.is_symlink():
+                        continue
+                    rel = fpath.relative_to(self.backup_path).as_posix()
+                    raw_map[rel] = fpath.read_bytes()
+        elif self.kind == "zip":
+            with zipfile.ZipFile(self.backup_path, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    norm = info.filename.lstrip("./")
+                    raw_map[norm] = zf.read(info)
+        elif self.kind == "tar.gz":
+            with tarfile.open(self.backup_path, "r:*") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    norm = member.name.lstrip("./")
+                    extracted = tf.extractfile(member)
+                    if extracted is not None:
+                        raw_map[norm] = extracted.read()
+
+        self._entries = self._strip_optional_wrapper(raw_map)
+
+    def read_manifest(self) -> Dict[str, object]:
+        if "MANIFEST.json" not in self._entries:
+            raise ValueError("MANIFEST.json not found inside backup.")
+        return json.loads(self._entries["MANIFEST.json"].decode("utf-8"))
+
+    def has_payload(self, rel_path: str) -> bool:
+        return f"files/{rel_path}" in self._entries
+
+    def read_payload(self, rel_path: str) -> bytes:
+        return self._entries[f"files/{rel_path}"]
+
+    def list_payload_paths(self) -> List[str]:
+        return sorted(k[len("files/") :] for k in self._entries if k.startswith("files/"))
+
+
+def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
+    manifest = reader.read_manifest()
+    entries = manifest.get("files", [])
+    errors: List[str] = []
+    verified_count = 0
+    manifest_paths = set()
+
+    for entry in entries:
+        rel_path = str(entry["rel_path"])
+        try:
+            validate_safe_rel_path(rel_path)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+
+        manifest_paths.add(rel_path)
+        if not reader.has_payload(rel_path):
+            errors.append(f"Missing payload file: files/{rel_path}")
+            continue
+
+        data = reader.read_payload(rel_path)
+        actual_sha = sha256_bytes(data)
+        expected_sha = str(entry["sha256"])
+        if actual_sha != expected_sha:
+            errors.append(
+                f"Checksum mismatch for {rel_path}: expected {expected_sha[:12]}..., got {actual_sha[:12]}..."
+            )
+            continue
+
+        if len(data) != int(entry["size"]):
+            errors.append(
+                f"Size mismatch for {rel_path}: expected {entry['size']}, got {len(data)}"
+            )
+            continue
+
+        verified_count += 1
+
+    extra_files = sorted(set(reader.list_payload_paths()) - manifest_paths)
+    if extra_files:
+        errors.append(f"Unexpected unlisted files in backup payload: {', '.join(extra_files[:5])}")
+
+    report = {
+        "valid": len(errors) == 0,
+        "snapshot_id": manifest.get("snapshot_id"),
+        "created_at_utc": manifest.get("created_at_utc"),
+        "verified_files": verified_count,
+        "expected_files": len(entries),
+        "errors": errors,
+    }
+    return len(errors) == 0, report
+
+
+def restore_backup(
+    backup_path: Path,
+    target_dir: Path,
+    categories: Optional[Sequence[str]] = None,
+    dry_run: bool = False,
+    skip_verify: bool = False,
+    safety_backup: bool = True,
+) -> Tuple[int, Dict[str, object]]:
+    reader = BackupReader(backup_path)
+    manifest = reader.read_manifest()
+
+    if not skip_verify:
+        ok, verify_report = verify_backup(reader)
+        if not ok:
+            return 2, {"status": "verification_failed", "verification": verify_report}
+    else:
+        verify_report = {"valid": None, "skipped": True}
+
+    target_root = target_dir.expanduser().resolve()
+    allowed_cats = set(categories) if categories else None
+
+    plan_create: List[str] = []
+    plan_overwrite: List[str] = []
+    plan_unchanged: List[str] = []
+    plan_filtered: List[str] = []
+
+    selected_entries: List[Tuple[str, bytes, str]] = []
+
+    for entry in manifest.get("files", []):
+        rel_path = str(entry["rel_path"])
+        cat = str(entry.get("category", "workspace_files"))
+        if allowed_cats is not None and cat not in allowed_cats:
+            plan_filtered.append(rel_path)
+            continue
+
+        safe_rel = validate_safe_rel_path(rel_path)
+        dest_path = (target_root / Path(*safe_rel.parts)).resolve()
+        if dest_path != target_root and target_root not in dest_path.parents:
+            raise ValueError(f"Resolved path escapes target directory: {rel_path}")
+
+        data = reader.read_payload(rel_path)
+        expected_sha = str(entry["sha256"])
+
+        if not dest_path.exists():
+            plan_create.append(rel_path)
+            selected_entries.append((rel_path, data, expected_sha))
+        else:
+            existing_sha = sha256_bytes(dest_path.read_bytes())
+            if existing_sha == expected_sha:
+                plan_unchanged.append(rel_path)
+            else:
+                plan_overwrite.append(rel_path)
+                selected_entries.append((rel_path, data, expected_sha))
+
+    safety_dir: Optional[Path] = None
+    if not dry_run:
+        target_root.mkdir(parents=True, exist_ok=True)
+        if safety_backup and plan_overwrite:
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+            safety_dir = target_root / f".muse-pre-restore-{stamp}"
+            for rel_path in plan_overwrite:
+                src = target_root / Path(*PurePosixPath(rel_path).parts)
+                dst = safety_dir / Path(*PurePosixPath(rel_path).parts)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+
+        for rel_path, data, expected_sha in selected_entries:
+            dest_path = target_root / Path(*PurePosixPath(rel_path).parts)
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(data)
+            if not skip_verify and sha256_bytes(dest_path.read_bytes()) != expected_sha:
+                raise RuntimeError(f"Post-write verification failed for {rel_path}")
+
+    result = {
+        "status": "dry_run" if dry_run else "restored",
+        "snapshot_id": manifest.get("snapshot_id"),
+        "target": str(target_root),
+        "verification": verify_report,
+        "safety_backup_dir": str(safety_dir) if safety_dir else None,
+        "counts": {
+            "create": len(plan_create),
+            "overwrite": len(plan_overwrite),
+            "unchanged": len(plan_unchanged),
+            "filtered_out": len(plan_filtered),
+        },
+        "create": plan_create,
+        "overwrite": plan_overwrite,
+        "unchanged": plan_unchanged,
+    }
+    return 0, result
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify and restore a Meta Muse backup snapshot.")
+    parser.add_argument("--backup", required=True, help="Path to backup (.zip, .tar.gz, or directory).")
+    parser.add_argument("--target", help="Target workspace directory to restore into.")
+    parser.add_argument("--verify-only", action="store_true", help="Only verify MANIFEST.json SHA-256 hashes.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview restore actions without writing.")
+    parser.add_argument("--categories", help="Comma-separated categories to restore (e.g. core_identity,memory).")
+    parser.add_argument("--skip-verify", action="store_true", help="Skip SHA-256 verification (not recommended).")
+    parser.add_argument(
+        "--no-safety-backup",
+        action="store_true",
+        help="Disable automatic .muse-pre-restore-* safety backup before overwriting.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    backup_path = Path(args.backup).expanduser().resolve()
+
+    try:
+        if args.verify_only:
+            reader = BackupReader(backup_path)
+            ok, report = verify_backup(reader)
+            if args.json:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+            else:
+                status = "VALID" if ok else "INVALID"
+                print(f"[VERIFY: {status}] {report.get('snapshot_id')}")
+                print(f"Verified Files : {report['verified_files']} / {report['expected_files']}")
+                for err in report["errors"]:
+                    print(f"  ERROR: {err}")
+            return 0 if ok else 2
+
+        if not args.target:
+            print("ERROR: --target is required unless --verify-only is specified.", file=sys.stderr)
+            return 1
+
+        cats = [c.strip() for c in args.categories.split(",") if c.strip()] if args.categories else None
+        code, result = restore_backup(
+            backup_path=backup_path,
+            target_dir=Path(args.target),
+            categories=cats,
+            dry_run=args.dry_run,
+            skip_verify=args.skip_verify,
+            safety_backup=not args.no_safety_backup,
+        )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        if code != 0:
+            print("RESTORE ABORTED: Backup integrity check failed.")
+            for err in result.get("verification", {}).get("errors", []):
+                print(f"  ERROR: {err}")
+        else:
+            label = "DRY RUN" if args.dry_run else "RESTORE COMPLETE"
+            c = result["counts"]
+            print(f"[{label}] {result['snapshot_id']} -> {result['target']}")
+            print(
+                f"Summary : create={c['create']}, overwrite={c['overwrite']}, "
+                f"unchanged={c['unchanged']}, filtered_out={c['filtered_out']}"
+            )
+            if result["safety_backup_dir"]:
+                print(f"Safety Backup : {result['safety_backup_dir']}")
+            if result["overwrite"]:
+                print("Overwritten files:")
+                for p in result["overwrite"][:20]:
+                    print(f"  ~ {p}")
+            if result["create"]:
+                print("Created files:")
+                for p in result["create"][:20]:
+                    print(f"  + {p}")
+
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
