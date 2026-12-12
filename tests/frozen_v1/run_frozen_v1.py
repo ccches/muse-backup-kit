@@ -1257,7 +1257,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     payload = {
-        "suite": "frozen_v1",
+        "suite": "repo_eng_v1",
         "seed": SEED,
         "schema_version": backup_muse.SCHEMA_VERSION,
         "layers": summary_rows,
@@ -1269,7 +1269,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
         print("=" * 72)
-        print(f"muse-backup-kit Frozen Regression Suite v1 (seed={SEED}, tool=v{backup_muse.SCHEMA_VERSION})")
+        print(f"muse-backup-kit Repo Engineering Regression (repo_eng_v1, seed={SEED}, tool=v{backup_muse.SCHEMA_VERSION})")
         print("=" * 72)
         print(f"{'Layer':<6}| {'Passed':>6} | {'Total':>5} | {'Rate':>6} | Failed IDs")
         print("-" * 6 + "+" + "-" * 8 + "+" + "-" * 7 + "+" + "-" * 8 + "+" + "-" * 38)

@@ -61,7 +61,7 @@ from secret_scanner import (  # noqa: E402
     scan_path_secrets,
 )
 
-SCHEMA_VERSION = "1.12.0"
+SCHEMA_VERSION = "1.12.1"
 REPO_URL = "https://github.com/ccches/muse-backup-kit"
 
 CRON_ARCHIVE_PATH_HINTS = (
@@ -151,12 +151,25 @@ HANDOVER_TEMPLATE_PLACEHOLDERS = (
     "muse-backup-YYYYMMDD-HHMMSS",
 )
 
+# Explicit "none / N/A / unconfigured" declaration matcher for HANDOVER.md sections:
+# Accepts natural Chinese/English declarations (including "无本地原物文件", "暂无活跃任务",
+# "未配置", "不适用", "None", "N/A", "Not applicable", "No local files") while still rejecting
+# meaningless prose filler like "无论如何..." or "没有任何具体信息...".
+_EXPLICIT_NONE_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:^|[\s:：\-*•（(【\[，。；])(?:无|暂无|均无|目前无|当前无|没有|未配置|未启用|当前为空|目前为空|全部为空|为空|不适用|none|n/a|not\s+applicable)(?:$|[\s，。；：、）)】\].!！])"
+    r"|"
+    r"(?:^|[\s:：\-*•（(【\[，。；])(?:无|暂无|均无|目前无|当前无|没有|未配置|未启用)(?:任何|本地|磁盘|自定义|活跃|外部|现有)?(?:原物|本地原物|文件|头像|语音|待办|任务|空间|服务|服务器|定时|计划任务|连接器|凭证|变更|记录|条目|配置|OAuth|Spaces?|cron)"
+    r"|"
+    r"\b(?:no\s+(?:local\s+|active\s+|custom\s+)?(?:files?|assets?|originals?|spaces?|tasks?|to-?dos?|cron|schedules?|servers?|connectors?|oauth|credentials?))\b"
+    r")"
+)
+
 # Structural verifiable anchor patterns for HANDOVER.md sections (no semantic guessing):
 # Requires at least one path/filename, date/time/timezone, version/port/cron expr, slug/env/backtick,
 # named service/entity, OR an explicit "无" / "None" / "N/A" declaration.
 _ANCHOR_PATTERNS: List[re.Pattern[str]] = [
-    # Explicit "none" declaration (Chinese or English)
-    re.compile(r"(?i)(?:^|[\s:：\-*•（(【\[])(?:无|暂无|无原物|没有|不适用|none|n/a)(?:$|[\s，。；：、）)】\].])"),
+    _EXPLICIT_NONE_RE,
     # File / directory path or timezone (e.g. workspace/ts-spaces/app, /home/hatch, Asia/Shanghai)
     re.compile(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*"),
     # Filename with extension (e.g. MEMORY.md, app.db, morning.cron, settings.json)
@@ -229,7 +242,7 @@ def validate_handover_text(text: str) -> Dict[str, object]:
     missing: List[str] = []
 
     def _is_explicit_none(body_text: str) -> bool:
-        return bool(_ANCHOR_PATTERNS[0].search(body_text))
+        return bool(_EXPLICIT_NONE_RE.search(body_text))
 
     for sec_name, _ in HANDOVER_REQUIRED_SECTIONS:
         if sec_name not in assigned_bodies:

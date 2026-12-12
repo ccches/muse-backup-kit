@@ -1795,6 +1795,133 @@ class MuseBackupKitV13Tests(unittest.TestCase):
             self.assertEqual(ov_fail.returncode, 7)
             self.assertEqual(json.loads(ov_fail.stdout)["status"], "aborted_oversized_files")
 
+    def test_v1121_skip_verify_expect_sha_corrupt_zip_and_handover_none(self) -> None:
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "hatch-v1121"
+            out = base / "out"
+            (ws / "workspace" / "custom-skills").mkdir(parents=True)
+            (ws / "SOUL.md").write_text("# Soul\nClean.\n", encoding="utf-8")
+            (ws / "MEMORY.md").write_text("# Memory\nClean.\n", encoding="utf-8")
+
+            bak = run_cli(
+                BACKUP, "--workspace", str(ws), "--output", str(out), "--format", "zip", "--execute", "--json"
+            )
+            self.assertEqual(bak.returncode, 0, bak.stderr)
+            art = json.loads(bak.stdout)["artifacts"][0]
+            zip_path = Path(art["path"])
+            good_sha = art["sha256"]
+            wrong_sha = ("0" if good_sha[0] != "0" else "1") + good_sha[1:]
+
+            # 1. --skip-verify + --expect-sha256 MUST STILL enforce outer SHA-256!
+            t1 = base / "restore-skip-bad"
+            r_bad = run_cli(
+                RESTORE,
+                "--backup",
+                str(zip_path),
+                "--target",
+                str(t1),
+                "--skip-verify",
+                "--expect-sha256",
+                wrong_sha,
+                "--execute",
+                "--json",
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            self.assertFalse(t1.exists())
+            self.assertEqual(json.loads(r_bad.stdout)["status"], "verification_failed")
+
+            t2 = base / "restore-skip-good"
+            r_good = run_cli(
+                RESTORE,
+                "--backup",
+                str(zip_path),
+                "--target",
+                str(t2),
+                "--skip-verify",
+                "--expect-sha256",
+                good_sha,
+                "--execute",
+                "--json",
+            )
+            self.assertEqual(r_good.returncode, 0, r_good.stderr)
+            self.assertTrue((t2 / "SOUL.md").is_file())
+
+            # 2. Corrupted/truncated zip, corrupted tar.gz, and malformed MANIFEST.json MUST return exit 2
+            #    with clean JSON and ZERO Python traceback!
+            corrupt_zip = base / "corrupt.zip"
+            corrupt_zip.write_bytes(zip_path.read_bytes()[:32])
+            corrupt_tar = base / "corrupt.tar.gz"
+            corrupt_tar.write_bytes(b"not-a-valid-gzip-tar-stream")
+            bad_manifest_zip = base / "bad-manifest.zip"
+            with zipfile.ZipFile(bad_manifest_zip, "w") as zf:
+                zf.writestr("MANIFEST.json", "{broken json")
+
+            for bad_arc in (corrupt_zip, corrupt_tar, bad_manifest_zip):
+                for mode_args in (
+                    ["--verify-only", "--json"],
+                    ["--drill", "--json"],
+                    ["--target", str(base / "t-corrupt"), "--json"],
+                ):
+                    res = run_cli(RESTORE, "--backup", str(bad_arc), *mode_args)
+                    self.assertEqual(res.returncode, 2, f"{bad_arc.name} {mode_args} expected rc=2, got {res.returncode}: {res.stderr}")
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertNotIn("Traceback", res.stdout)
+                    parsed = json.loads(res.stdout)
+                    self.assertTrue(parsed.get("valid") is False or parsed.get("status") in ("verification_failed", "drill_failed"))
+
+            # 3. Broadened HANDOVER explicit-none declarations pass, while filler still fails!
+            broad_none_ho = base / "broad-none-ho.md"
+            broad_none_ho.write_text(
+                "# Handover\n\n"
+                "## 1. Identity & Avatar\n无本地原物文件\n\n"
+                "## 2. Priority & Conflict Rule\n不适用\n\n"
+                "## 3. Cron Schedules\n未配置定时任务\n\n"
+                "## 4. Spaces Purpose\n无自定义空间\n\n"
+                "## 5. 待办权威源\n暂无活跃任务\n\n"
+                "## 6. OAuth & Credentials\nNot applicable — no local files.\n",
+                encoding="utf-8",
+            )
+            ho_ok = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ws),
+                "--output",
+                str(out),
+                "--handover",
+                str(broad_none_ho),
+                "--require-handover",
+                "--json",
+            )
+            self.assertEqual(ho_ok.returncode, 0, ho_ok.stdout)
+            self.assertTrue(json.loads(ho_ok.stdout)["handover_validation"]["valid"])
+
+            filler_ho = base / "filler-wu-ho.md"
+            filler_ho.write_text(
+                "## 1. Identity & Avatar\n无本地原物文件\n\n"
+                "## 2. Priority & Conflict Rule\n无论如何这里就是随便凑一些字数来糊弄过去吧\n\n"
+                "## 3. Cron Schedules\n未配置定时任务\n\n"
+                "## 4. Spaces Purpose\n无自定义空间\n\n"
+                "## 5. 待办权威源\n暂无活跃任务\n\n"
+                "## 6. OAuth & Credentials\nNot applicable.\n",
+                encoding="utf-8",
+            )
+            ho_bad = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ws),
+                "--output",
+                str(out),
+                "--handover",
+                str(filler_ho),
+                "--require-handover",
+                "--json",
+            )
+            self.assertEqual(ho_bad.returncode, 4)
+            self.assertIn("priority_conflict", json.loads(ho_bad.stdout)["handover_validation"]["missing_anchor_sections"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

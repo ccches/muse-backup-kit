@@ -26,10 +26,15 @@ import sys
 import tarfile
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class CorruptedBackupError(ValueError):
+    """Raised when a backup archive or its MANIFEST.json is corrupted, truncated, or malformed."""
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -198,47 +203,59 @@ class BackupReader:
                         continue
                     raw_map[rel] = fpath.read_bytes()
         elif self.kind == "zip":
-            with zipfile.ZipFile(self.backup_path, "r") as zf:
-                for info in zf.infolist():
-                    mode = info.external_attr >> 16
-                    if stat.S_ISLNK(mode):
-                        self.unsafe_entries.append(f"Unsafe symlink member in zip: {info.filename!r}")
-                        continue
-                    norm = self._normalize_archive_path(info.filename, is_dir=info.is_dir())
-                    if info.is_dir() or norm is None:
-                        continue
-                    if norm in raw_map:
-                        self.duplicate_entries.append(norm)
-                        continue
-                    raw_map[norm] = zf.read(info)
+            try:
+                with zipfile.ZipFile(self.backup_path, "r") as zf:
+                    for info in zf.infolist():
+                        mode = info.external_attr >> 16
+                        if stat.S_ISLNK(mode):
+                            self.unsafe_entries.append(f"Unsafe symlink member in zip: {info.filename!r}")
+                            continue
+                        norm = self._normalize_archive_path(info.filename, is_dir=info.is_dir())
+                        if info.is_dir() or norm is None:
+                            continue
+                        if norm in raw_map:
+                            self.duplicate_entries.append(norm)
+                            continue
+                        raw_map[norm] = zf.read(info)
+            except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, RuntimeError, OSError) as exc:
+                raise CorruptedBackupError(f"Corrupted or unreadable zip archive ({self.backup_path.name}): {exc}") from exc
         elif self.kind == "tar.gz":
-            with tarfile.open(self.backup_path, "r:*") as tf:
-                for member in tf.getmembers():
-                    if member.issym() or member.islnk():
-                        self.unsafe_entries.append(f"Unsafe symlink/hardlink member in tar: {member.name!r}")
-                        continue
-                    if member.isdir():
-                        self._normalize_archive_path(member.name, is_dir=True)
-                        continue
-                    if not member.isfile():
-                        self.unsafe_entries.append(f"Unsafe non-regular member in tar: {member.name!r}")
-                        continue
-                    norm = self._normalize_archive_path(member.name, is_dir=False)
-                    if norm is None:
-                        continue
-                    if norm in raw_map:
-                        self.duplicate_entries.append(norm)
-                        continue
-                    extracted = tf.extractfile(member)
-                    if extracted is not None:
-                        raw_map[norm] = extracted.read()
+            try:
+                with tarfile.open(self.backup_path, "r:*") as tf:
+                    for member in tf.getmembers():
+                        if member.issym() or member.islnk():
+                            self.unsafe_entries.append(f"Unsafe symlink/hardlink member in tar: {member.name!r}")
+                            continue
+                        if member.isdir():
+                            self._normalize_archive_path(member.name, is_dir=True)
+                            continue
+                        if not member.isfile():
+                            self.unsafe_entries.append(f"Unsafe non-regular member in tar: {member.name!r}")
+                            continue
+                        norm = self._normalize_archive_path(member.name, is_dir=False)
+                        if norm is None:
+                            continue
+                        if norm in raw_map:
+                            self.duplicate_entries.append(norm)
+                            continue
+                        extracted = tf.extractfile(member)
+                        if extracted is not None:
+                            raw_map[norm] = extracted.read()
+            except (tarfile.TarError, zlib.error, EOFError, OSError) as exc:
+                raise CorruptedBackupError(f"Corrupted or unreadable tar.gz archive ({self.backup_path.name}): {exc}") from exc
 
         self._entries = self._strip_optional_wrapper(raw_map)
 
     def read_manifest(self) -> Dict[str, object]:
         if "MANIFEST.json" not in self._entries:
-            raise ValueError("MANIFEST.json not found inside backup.")
-        return json.loads(self._entries["MANIFEST.json"].decode("utf-8"))
+            raise CorruptedBackupError("MANIFEST.json not found inside backup.")
+        try:
+            data = json.loads(self._entries["MANIFEST.json"].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CorruptedBackupError(f"Malformed MANIFEST.json inside backup: {exc}") from exc
+        if not isinstance(data, dict):
+            raise CorruptedBackupError("Malformed MANIFEST.json: root must be a JSON object.")
+        return data
 
     def read_state_inventory(self) -> Optional[Dict[str, object]]:
         if "STATE_INVENTORY.json" not in self._entries:
@@ -412,6 +429,45 @@ def verify_backup(
     return len(errors) == 0, report
 
 
+def _corrupted_verify_report(
+    backup_path: Path,
+    error_msg: str,
+    expect_sha256: Optional[str] = None,
+) -> Dict[str, object]:
+    expected_outer_sha = normalize_expected_sha256(expect_sha256)
+    actual_outer_sha: Optional[str] = None
+    outer_matched: Optional[bool] = None
+    errors: List[str] = [error_msg]
+    try:
+        actual_outer_sha = compute_artifact_sha256(backup_path)
+        if expected_outer_sha is not None:
+            outer_matched = actual_outer_sha == expected_outer_sha
+            if not outer_matched:
+                errors.insert(
+                    0,
+                    f"Artifact SHA-256 mismatch (possible simultaneous tamper or corruption): "
+                    f"expected {expected_outer_sha[:16]}..., got {actual_outer_sha[:16]}...",
+                )
+    except OSError:
+        pass
+    return {
+        "valid": False,
+        "snapshot_id": None,
+        "created_at_utc": None,
+        "artifact_sha256": actual_outer_sha,
+        "artifact_sha256_expected": expected_outer_sha,
+        "artifact_sha256_matched": outer_matched,
+        "has_state_inventory": False,
+        "has_restore_note": False,
+        "has_bundled_restore_script": False,
+        "has_handover": False,
+        "verified_files": 0,
+        "expected_files": 0,
+        "verified_extras": [],
+        "errors": errors,
+    }
+
+
 def restore_backup(
     backup_path: Path,
     target_dir: Path,
@@ -423,15 +479,52 @@ def restore_backup(
     restore_handover: bool = True,
     expect_sha256: Optional[str] = None,
 ) -> Tuple[int, Dict[str, object]]:
-    reader = BackupReader(backup_path)
-    manifest = reader.read_manifest()
+    # Validate --expect-sha256 syntax upfront (raises ValueError -> exit 1 if malformed)
+    expected_outer_sha = normalize_expected_sha256(expect_sha256)
+
+    # Always enforce out-of-band --expect-sha256 even when --skip-verify is set!
+    if expected_outer_sha is not None:
+        actual_outer_sha = compute_artifact_sha256(backup_path)
+        if actual_outer_sha != expected_outer_sha:
+            err = (
+                f"Artifact SHA-256 mismatch (possible simultaneous tamper): "
+                f"expected {expected_outer_sha[:16]}..., got {actual_outer_sha[:16]}..."
+            )
+            return 2, {
+                "status": "verification_failed",
+                "verification": {
+                    "valid": False,
+                    "artifact_sha256": actual_outer_sha,
+                    "artifact_sha256_expected": expected_outer_sha,
+                    "artifact_sha256_matched": False,
+                    "verified_files": 0,
+                    "expected_files": 0,
+                    "verified_extras": [],
+                    "errors": [err],
+                },
+            }
+
+    try:
+        reader = BackupReader(backup_path)
+        manifest = reader.read_manifest()
+    except CorruptedBackupError as exc:
+        return 2, {
+            "status": "verification_failed",
+            "verification": _corrupted_verify_report(backup_path, str(exc), expect_sha256=expect_sha256),
+        }
 
     if not skip_verify:
         ok, verify_report = verify_backup(reader, expect_sha256=expect_sha256)
         if not ok:
             return 2, {"status": "verification_failed", "verification": verify_report}
     else:
-        verify_report = {"valid": None, "skipped": True}
+        verify_report = {
+            "valid": None,
+            "skipped": True,
+            "artifact_sha256": reader.compute_artifact_sha256(),
+            "artifact_sha256_expected": expected_outer_sha,
+            "artifact_sha256_matched": True if expected_outer_sha is not None else None,
+        }
 
     target_root = target_dir.expanduser().resolve()
     target_promoted_from: Optional[str] = None
@@ -649,8 +742,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if args.verify_only:
-            reader = BackupReader(backup_path)
-            ok, report = verify_backup(reader, expect_sha256=args.expect_sha256)
+            # Validate --expect-sha256 syntax before reading archive (exit 1 on bad CLI flag)
+            normalize_expected_sha256(args.expect_sha256)
+            try:
+                reader = BackupReader(backup_path)
+                ok, report = verify_backup(reader, expect_sha256=args.expect_sha256)
+            except CorruptedBackupError as exc:
+                ok = False
+                report = _corrupted_verify_report(backup_path, str(exc), expect_sha256=args.expect_sha256)
             if args.json:
                 print(json.dumps(report, indent=2, ensure_ascii=False))
             else:

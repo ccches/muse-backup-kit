@@ -1,6 +1,6 @@
 # Muse Backup Kit (`muse-backup-kit`)
 
-一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **Core-First 核心状态安全备份、校验与恢复工具包**（`v1.12.0`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
+一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **Core-First 核心状态安全备份、校验与恢复工具包**（`v1.12.1`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
 
 > **重要范围说明（默认是 `core` 核心包，不是“全量/full backup”）**
 > 本工具默认采用 **`--profile core`（核心包）**，**绝不盲目全盘打包**：
@@ -66,8 +66,8 @@ muse-backup-kit/
 ├── README.md
 ├── LICENSE
 ├── tests/
-│   └── frozen_v1/                     # 冻结同卷回归集 v1（固定种子 + 全包明文扫描 + R20 手动评分模板）
-│       ├── run_frozen_v1.py           # 一条命令输出 F37/S48/D24/Q20/N10 与 X 探索项分数表
+│   └── frozen_v1/                     # 仓库工程回归集（repo_eng_v1，固定种子 + 全包明文扫描 + R20 手动评分模板）
+│       ├── run_frozen_v1.py           # 一条命令输出仓库工程回归分数表（仅与同套件历史版本对比）
 │       ├── fixture_gen.py             # 固定种子（SEED=20261211）确定性夹具生成器
 │       ├── R20_MANUAL_RUBRIC.md       # 真实数据 R20 语义恢复手动流程与判分表模板
 │       └── README.md
