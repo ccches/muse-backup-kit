@@ -1,14 +1,14 @@
 ---
 name: muse-backup
 description: >-
-  Core-first, secret-safe backup, runtime state inventory, SHA-256 verification, empty-directory
-  restore drill, and safe restore workflow for Meta Muse personal AI agents. Understands real
-  two-layer Muse Secure VM layout (/home/hatch + workspace/: SOUL.md, IDENTITY.md, USER.md,
-  PROACTIVE_PREFERENCES.md, MEMORY.md, goals/, your_files/, custom-skills/, custom-connectors/,
-  cron.d/, ts-spaces/). Defaults to --profile core (explicitly excluding Spaces code/app.db,
-  memory/bank/, uploads/large media unless opted in), local timestamped .zip output, dry-run
-  approval gates on both backup and restore, and a mandatory --drill restore check. Use when the
-  user asks to back up, snapshot, export, verify, migrate, or restore their Muse agent.
+  Core-first private backup, runtime state inventory, SHA-256 verification, empty-directory
+  restore drill, and file restore workflow for Meta Muse personal AI agents. Designed for the
+  tested two-layer Muse layout (/home/hatch + workspace/) and compatible with flat single-layer
+  layouts. Defaults to --profile core (excluding Spaces code/app.db, memory/bank/, uploads/media
+  unless opted in), local timestamped .zip output (zero network/uploads), dry-run approval gates
+  on both backup and restore, credential-filename hard exclusions, best-effort secret scanning,
+  and post-backup restore drill. Not a full clone or absolute redaction tool. Use when the user
+  asks to back up, snapshot, export, verify, migrate, or restore their Muse agent.
 license: MIT
 metadata:
   author: ccches
@@ -16,14 +16,14 @@ metadata:
   compatibility: "Meta Muse Secure VM (dual-layer /home/hatch + workspace/ & flat layouts), Python 3.8+ stdlib only"
 ---
 
-# Muse Core-First Backup & Restore (`muse-backup`)
+# Muse Core-First Private Backup & File Restore (`muse-backup`)
 
-Create verifiable, secret-safe snapshots of a Meta Muse agent using a **Core-First + Opt-In Zones** scope model, **local `.zip` by default**, **dry-run approval gates on both backup and restore**, and a **mandatory empty-directory restore drill (`--drill`)**.
+Create SHA-256 verified local snapshots of a Meta Muse agent using a **Core-First + Opt-In Zones** scope model, **local `.zip` by default (zero network, no built-in upload)**, **dry-run approval gates on both backup and restore**, **credential-filename hard exclusions + best-effort secret scanning**, and an **automatic post-backup empty-directory restore drill**.
 
-> **Important Scope Notice (Not Blind Full-Disk Backup):**
-> Default `--profile core` backs up your portable agent brain & workflows (`SOUL.md`, `PROACTIVE_PREFERENCES.md`, `MEMORY.md`, `memory/` logs, `goals/`, `your_files/`, `custom-skills/`, `custom-connectors/`, `cron.d/`, configs). It **intentionally excludes** Spaces source code (`ts-spaces/`), Space databases (`app.db`), derived memory (`memory/bank/`, `memory/derived/`), general workspace uploads/large media, and all credential files unless you explicitly opt in (e.g., `--include spaces_code`).
+> **Important Scope & Boundary Notice (Not a Full Clone, Not Absolute Redaction):**
+> Default `--profile core` backs up your portable agent brain & workflows (`SOUL.md`, `PROACTIVE_PREFERENCES.md`, `MEMORY.md`, curated `memory/` logs, `goals/`, `your_files/`, user-authored `.md` docs under `user/`, `custom-skills/`, `custom-connectors/`, `cron.d/` definitions, configs; single files >25MB skipped with warning). It **excludes by default** Spaces source code (`ts-spaces/`), Space databases (`app.db`), derived/ephemeral memory (`memory/bank/`, `memory/derived/`, `memory/shopping/`, Layer-2 machine `.json`/`.jsonl`), uploads/media, local `avatars/`, OAuth/login state, live platform runtime state, and credential filenames. Secret scanning is **best-effort** (unlisted vendor keys or edge-case formats can still slip through — never publish backups; encrypt strongly before any private upload). **Restore only restores files**: cron schedules must be checked and re-registered manually, and Spaces data, OAuth grants, avatar/voice originals, and live server state must be rebuilt out-of-band.
 
-> **Note on Execution Approval:** Running scripts cloned from GitHub in Meta Muse may trigger a script-execution confirmation prompt. All scripts use Python 3 standard library only (zero third-party packages) and default to read-only `dry-run` so the user can review the exact plan before any write occurs.
+> **Note on Execution Approval:** Running scripts cloned from GitHub in Meta Muse may trigger a script-execution confirmation prompt. All scripts use Python 3 standard library only (zero third-party packages, zero network calls) and default to `dry-run` (writing zero backup/target files) so the user can review the plan before any write occurs.
 
 ---
 
@@ -45,17 +45,17 @@ Meta Muse Secure VMs typically use a **two-layer layout** (`/home/hatch/` at Lay
 | `core_identity` | **Core (Included)** | `SOUL.md`, `IDENTITY.md`, `USER.md`, `PROACTIVE_PREFERENCES.md`, `AGENTS.md`, `TOOLS.md`, `HEARTBEAT.md`, `BOOTSTRAP.md` |
 | `memory` | **Core (Included)** | `MEMORY.md` and human-authored markdown logs under `memory/`, `workspace/memory/` (curated `.md`/`.txt`), `journal/`, `notes/` (excludes `memory/bank/`, `derived/`, `memory/shopping/`, runtime state/logs & Layer-2 machine `.json`/`.jsonl` files) |
 | `goals` | **Core (Included)** | `goals/`, `workspace/goals/` |
-| `user_files` | **Core (Included)** | `your_files/`, `workspace/your_files/`, plus user-authored Markdown docs under `user/` and `workspace/user/` (e.g. `mini-orchestrator-plan.md`, `service-expiry.md`, `tools-watchlist.md`) |
-| `skills` | **Core (Included)** | `custom-skills/`, `workspace/custom-skills/`, `skills/`, `.agents/skills/`, `.muse/skills/` (excludes runtime state/logs; pass `--exclude <glob>` to omit specific installed third-party skills) |
+| `user_files` | **Core (Included)** | `your_files/`, `workspace/your_files/` (files >25MB skipped with warning by default), plus user-authored Markdown docs under `user/` and `workspace/user/` (e.g. plans, checklists, expiry notes) |
+| `skills` | **Core (Included)** | `custom-skills/`, `workspace/custom-skills/`, `skills/`, `.agents/skills/`, `.muse/skills/` (**includes third-party installed skills by default**; excludes runtime state/logs; pass `--exclude <glob>` to omit specific skills) |
 | `connectors` | **Core (Included)** | `custom-connectors/`, `workspace/custom-connectors/`, `connectors/` |
-| `automations` | **Core (Included)** | Active `cron.d/`, `workspace/cron.d/`, `routines/`, `automations/`, `cron/`, `schedules/`, `workflows/`, `hooks/` (excludes archived/disabled cron definitions like `archive/`, `*.disabled`, `*.bak` and runtime state/log/hidden files) |
-| `configs` | **Core (Included)** | Non-secret authored config files under `config/`, `.agents/rules/`, top-level non-hidden JSON/YAML/TOML (excludes hidden runtime dotfiles like `.xkit_state.json` and `*_state.json`/`*.pid`/`*.lock`/`*.log`) |
+| `automations` | **Core (Included)** | `cron.d/`, `workspace/cron.d/`, `routines/`, `automations/`, `cron/`, `schedules/`, `workflows/`, `hooks/` (excludes `archive/`/`archived/`/`disabled/`/`old/` subdirs, `*.disabled`/`*.bak`, and runtime state/log/hidden files; custom archive names like `_archive/` or expired one-shot jobs may still remain) |
+| `configs` | **Core (Included)** | Config files under `config/`, `.agents/rules/`, top-level non-hidden JSON/YAML/TOML (excludes hidden runtime dotfiles like `.xkit_state.json` and `*_state.json`/`*.pid`/`*.lock`/`*.log`; directory alone does not guarantee all remaining files are non-sensitive) |
 | `derived_memory` | Opt-in (`--include`) | Derived memory banks, caches, indexes, ephemeral folders & Layer-2 machine memory artifacts (`memory/bank/`, `memory/derived/`, `memory/shopping/`, `workspace/memory/*.json`, `*.faiss`, `memory.db`) |
 | `spaces_code` | Opt-in (`--include`) | Muse Spaces source code (`ts-spaces/`, `workspace/ts-spaces/`, `spaces/`) excluding databases & build caches |
-| `spaces_data` | Opt-in (`--include`) | Space databases & runtime data (`app.db`, `*.sqlite*`, `ts-spaces/*/data/`) |
+| `spaces_data` | Opt-in (`--include`) | Space databases & runtime data (`app.db`, `*.sqlite*`, `ts-spaces/*/data/`; excluded by default, triggers warning when opted in) |
 | `user_data` | Opt-in (`--include`) | Non-markdown data/state/cache blobs under `user/`, `workspace/user/` (authored `.md` docs are already in core `user_files`) |
 | `media` | Opt-in (`--include`) | `imagine_media/`, `media/`, `uploads/` (both layers) |
-| `avatars` | Opt-in (`--include`) | `avatars/`, `workspace/avatars/` |
+| `avatars` | Opt-in (`--include`) | Local `avatars/`, `workspace/avatars/` directories only (does not capture hosted UI avatar or voice originals) |
 | `research` | Opt-in (`--include`) | `research/`, `research_notes/`, `workspace/research/`, `workspace/research_notes/` |
 | `workspace_files` | Opt-in (`--include`) | Other miscellaneous workspace scripts, archived/disabled cron definitions, and runtime state/dotfiles outside core |
 
@@ -101,13 +101,13 @@ To lift semantic recovery without bloating `--profile core`, compile a concise t
 - **OAuth & Credential Rebuild Checklist (Names Only)**: connected OAuth integrations and required login/env var names to re-enter after migration (never secret values).
 - **Post-Cutover Live-Check Checklist (`现查清单`, R17 / R19)**: live server ports/processes and OAuth grants are intentionally NEVER packed into the backup; list exact commands/UI screens to verify live after cutover (R17 & R19 are expected to remain `0.5` by design).
 
-`backup_muse.py` validates `HANDOVER.md` structurally: each Markdown heading satisfies **at most one** required section, and every section requires `>=20` substantive characters AND **at least one verifiable anchor** (file/dir path, filename, date/time, port/version, slug/service name) or an explicit `无` / `None` declaration (preventing meaningless prose filler without brittle semantic guessing). With `--handover` alone, stubs abort (exit code 4) while incomplete/anchorless sections warn; with `--require-handover`, **any** missing, thin, anchorless, or invalid handover aborts (exit code 4). `restore_muse.py` restores `HANDOVER.md` to `<target>/HANDOVER.md` (unless `--no-restore-handover`).
+`backup_muse.py` validates `HANDOVER.md` **structurally only**: each Markdown heading satisfies **at most one** required section, and every section requires `>=20` substantive characters AND **at least one verifiable anchor** (file/dir path, filename, date/time, port/version, slug/service name) or an explicit `无` / `None` declaration. Structural validation does **not** verify whether handover facts or timestamps are accurate or up to date. With `--handover` alone, stubs abort (exit code 4) while incomplete/anchorless sections warn; with `--require-handover`, **any** missing, thin, anchorless, or invalid handover aborts (exit code 4). `restore_muse.py` restores `HANDOVER.md` to `<target>/HANDOVER.md` (unless `--no-restore-handover`).
 
-> **Expected R20 Semantic Ceiling (`core` vs `opt-in`):** `--profile core` + `HANDOVER.md` targets ~**17.5 / 20** (87.5%). Adding explicit opt-ins (`--include spaces_code,spaces_data,avatars`) raises R16/R18 toward ~**18.5–19.0 / 20**, while R17 (live servers) and R19 (OAuth grants) remain **0.5 by design**.
+> **Semantic Recovery Reference (Not a Guarantee):** On one real `core` snapshot + freshly written `HANDOVER.md`, the author's non-blind R20 evaluation scored **17.5 / 20** (`R16`–`R20` at `0.5` each under `core`). Your actual recovery completeness depends on your memory files, handover quality, and opt-in zones; live servers (`R17`) and OAuth grants (`R19`) are out-of-band by design.
 
 ### Handling Verified False Positives in `strict` Mode
 
-In `strict` mode, the unified `secret_scanner.py` engine scans **payload files (text + binary), filenames, `HANDOVER.md`, AND `STATE_INVENTORY.json` previews / Space `purpose` fields** (with overlapping span-union masking so no tail leaks). If `strict` aborts on verified synthetic examples (such as regex specification tables), inspect the **full-line masked context snippet** (`***` masks every secret on that line so sibling secrets never leak). For confirmed false positives:
+In `strict` mode, `secret_scanner.py` performs **best-effort** scanning across payload files (text + binary), filenames, `HANDOVER.md`, and `STATE_INVENTORY.json` previews / Space `purpose` fields (remember: best-effort scanning is not absolute redaction and can miss unlisted key formats). If `strict` aborts on verified synthetic examples (such as regex specification tables), inspect the masked context snippet (`***`). For confirmed false positives:
 - **External allowlist file (Recommended)**: Create an external JSON allowlist outside the workspace (e.g. `/tmp/allowlist.json`, see [assets/secret-allowlist.example.json](./assets/secret-allowlist.example.json)) specifying exact `rel_path`, `lines`, `rules`, and **mandatory** `line_sha256` (12–64 hex chars of SHA-256 of the stripped line to prevent line-drift bypass), then pass `--secret-allowlist /tmp/allowlist.json`.
 - **One-off CLI exemption**: Pass `--allow-secret-path "your_files/secret-scanner-spec.md:COOKIE_SESSION,BEARER_HEADER"` (matches full relative path only; optional `:RULE1,RULE2` scopes rules).
 - **Source-embedded exemptions are NOT trusted by default**: Inline `muse-backup: allow-secret[RULE]` markers (strictly scoped — never silently downgrading to whole-line) and `<root>/.muse-backup-allowlist.json` are ignored unless `--trust-source-exemptions` is explicitly passed (and `.muse-backup-allowlist.json` is never backed up into snapshots). Every active exemption is surfaced as a loud `WARNING` in JSON/CLI output (including `strict` abort reports).
@@ -141,7 +141,7 @@ python3 scripts/backup_muse.py \
 
 ### Step 4: Automatic Post-Backup Drill & Independent Verification
 
-`backup_muse.py --execute` now runs an **automatic empty-directory restore drill (`auto-drill`) by default** against every created artifact (including out-of-band artifact SHA-256 verification and post-write per-file SHA-256 checks). If auto-drill fails, backup aborts with **exit code 6** and never reports false success. You can also run independent verification/drill explicitly at any time:
+`backup_muse.py --execute` runs an **automatic empty-directory restore drill (`auto-drill`) by default** against every created artifact (verifying `MANIFEST.json` and post-write per-file SHA-256 in an isolated temp dir) and prints the outer artifact SHA-256. If auto-drill fails, backup exits with **code 6** — do **not** treat any written archive as usable. Note that out-of-band tamper verification only takes effect when you save the printed artifact SHA-256 **outside** the backup and pass `--expect-sha256` during restore/verification:
 
 ```bash
 # 1. Verify SHA-256 manifest, STATE_INVENTORY.json, RESTORE_NOTE.md & optional out-of-band artifact SHA-256
@@ -190,5 +190,5 @@ Read [references/restore-guide.md](./references/restore-guide.md) and [reference
 - **Empty backup, oversized & collision guards**: `backup_muse.py` refuses 0-file backups by default (exit code 3), warns on 0 core files, explicitly warns on every oversized skipped file (`--fail-on-oversized` turns this into exit code 7 rejection), and warns whenever same-second `.zip`/`.tar.gz` archives are renamed to `-01`/`-02` (`--no-rename-on-collision` turns this into rejection).
 - **Automatic restore drill**: `backup_muse.py --execute` automatically drills every created artifact into an isolated temporary empty directory by default (exit code 6 on failure; pass `--no-drill` only if explicitly skipping).
 - **No silent dir overwrites**: `--format dir` refuses existing non-empty directories unless `--overwrite-dir` + existing `MANIFEST.json` (preserving `.git/`).
-- **Threat model & metadata limits**: Unsigned SHA-256 hashes defend against accidental corruption and payload-only tampering. To also defeat simultaneous modification of both files and `MANIFEST.json` with zero key management, save the printed outer artifact SHA-256 outside the backup and verify with `--expect-sha256 <saved-hash>` (and encrypt externally with a strong passphrase before cloud storage). Empty directories, POSIX executable bits, and `mtime` are not restored automatically.
-- **Treat backups as private**: Even with text + binary + filename secret scanning (`aws_secret_access_key` & compound cloud/DB secret labels, JSON key quoting, `Bearer`, JWT, URL creds, Cookie/Session, bare `token:`, short passwords, Chinese `密码/密钥/令牌`, binary tokens) and strict archive verification (`MANIFEST.json` covers payload + `STATE_INVENTORY.json` + `RESTORE_NOTE.md` + `tools/restore_muse.py` + `HANDOVER.md`, rejecting any unregistered, traversal, absolute, or symlink entries), memory prose can still contain personal identifiers or hostnames. Never push to a public GitHub repo.
+- **Threat model & metadata limits**: Without `--expect-sha256`, unsigned SHA-256 hashes defend against accidental corruption and payload-only tampering, NOT simultaneous modification of both files and `MANIFEST.json` (directory artifact hashes also exclude `.git/`). Save the printed outer artifact SHA-256 outside the backup and pass `--expect-sha256 <saved-hash>` at restore time to detect simultaneous tampering (and encrypt externally with a strong passphrase before any private upload). Empty directories, POSIX executable bits, and `mtime` are not restored automatically.
+- **Treat backups as private**: Secret scanning is **best-effort** (unlisted vendor keys, HTTP Basic, SAS tokens, unusual punctuation/whitespace values, or long-value tails can still be missed), and memory prose naturally contains personal identifiers and hostnames. Never push to a public repo or share backups publicly.

@@ -35,12 +35,12 @@
 | `R19` | OAuth Grants | Live OAuth session status for Google/Notion/etc. connectors | `0.5` | **Always `0.5` by design** (OAuth tokens are never backed up; use `现查清单` in `HANDOVER.md` to re-authorize live) |
 | `R20` | Authoritative To-Do | Live up-to-date task state stored outside markdown (e.g. Space DB) | `0.5` | Design limit in `core` (fill `待办权威源` with authoritative source + capture timestamp + expiry window; lifts with `spaces_data` if DB-backed) |
 
-### Expected Score Ceilings (`core` vs `opt-in` / `full`)
+### Reference Example (`core` vs `opt-in`)
 
-| Backup Scope | Expected R20 Score | What Lifts vs What Stays `0.5` |
-| :--- | :---: | :--- |
-| `--profile core` + `HANDOVER.md` | **17.5 / 20 (87.5%)** | `R01`–`R15` = `15.0`, `R16`–`R20` = `2.5` (safe minimal default; never includes `app.db` or media) |
-| `--profile core --include spaces_code,spaces_data,avatars` + v1.11 `HANDOVER.md` (or `--profile full`) | **18.5–19.0 / 20 (92.5–95.0%)** | `R16` (if local originals exist), `R18` (Spaces code + `app.db`), and DB-backed `R20` lift; **`R17` (live servers) & `R19` (OAuth grants) ALWAYS remain `0.5` by design** |
+| Backup Scope | Observed / Expected Notes | What Is Covered vs What Stays Out-of-Band |
+| :--- | :--- | :--- |
+| `--profile core` + `HANDOVER.md` | **17.5 / 20 (87.5%)** on author's non-blind real snapshot (example only, not a universal guarantee) | `R01`–`R15` = `15.0`, `R16`–`R20` = `2.5` (safe default; omits `app.db`, Spaces code, uploads/media, and local `avatars/`) |
+| `--profile core --include spaces_code,spaces_data,avatars` + `HANDOVER.md` | Not formally benchmarked (depends on local files) | Can additionally recover Spaces source/DBs and local `avatars/` images (if present on disk); **`R17` (live servers) & `R19` (OAuth grants) ALWAYS remain `0.5` by design** |
 
 ## Run Log Template
 

@@ -34,9 +34,9 @@ Meta Muse Spaces are split into two distinct opt-in zones so large builds or liv
 - **`spaces_code`**: Source files, `package.json`, configs (auto-excludes `node_modules/`, `.next/`, `dist/`, build caches, and DBs).
 - **`spaces_data`**: Stateful databases (`app.db`, `*.sqlite*`, `*-wal`, `*-shm`) and runtime `data/` folders.
 
-> **Important `spaces_data` Privacy & Consistency Warning:** `spaces_data` is **never enabled by default** (`--profile core` and `--profile core+spaces` exclude it). Opting into `--include spaces_data` (or `--profile full`) packages live user application records (`app.db`) that may contain sensitive personal data and triggers an explicit warning in both CLI output and `RESTORE_NOTE.md`. Always stop Space servers or use `sqlite3 .backup` before archiving, and treat any snapshot containing `spaces_data` as strictly private.
+> **Important `spaces_data` Privacy & Consistency Warning:** `spaces_data` is **excluded by default** (`--profile core` and `--profile core+spaces` omit it). Only when explicitly opted in via `--include spaces_data` (or `--profile full`) are Space databases (`app.db`) archived, triggering an explicit warning in both CLI output and `RESTORE_NOTE.md`. Always stop Space servers or use `sqlite3 .backup` before archiving, and treat any snapshot containing `spaces_data` as strictly private.
 >
-> **Semantic Recovery Expectation (`core` vs `opt-in`):** `--profile core` + `HANDOVER.md` targets ~**17.5 / 20** on R20 (`R16`/`R18` at `0.5`). Adding `--include spaces_code,spaces_data,avatars` lifts `R16`/`R18` toward ~**18.5–19.0 / 20**, while `R17` (live servers) and `R19` (OAuth grants) remain **0.5 by design**.
+> **Semantic Recovery Reference (`core` vs `opt-in`):** On one real `core` snapshot + `HANDOVER.md`, the author's non-blind R20 evaluation scored **17.5 / 20** (`R16`–`R20` at `0.5` each). Opting into `spaces_code`, `spaces_data`, and local `avatars` can cover additional Space/avatar files (not formally re-scored in R20), while `R17` (live servers) and `R19` (OAuth grants) always remain out-of-band (`0.5`) by design.
 
 ### Pre-Backup Checklist (Spaces)
 1. **List every Space** from `STATE_INVENTORY.json` → `spaces[]` (directory, entrypoints, `app.db` presence).
