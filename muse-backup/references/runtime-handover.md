@@ -34,6 +34,10 @@ Meta Muse Spaces are split into two distinct opt-in zones so large builds or liv
 - **`spaces_code`**: Source files, `package.json`, configs (auto-excludes `node_modules/`, `.next/`, `dist/`, build caches, and DBs).
 - **`spaces_data`**: Stateful databases (`app.db`, `*.sqlite*`, `*-wal`, `*-shm`) and runtime `data/` folders.
 
+> **Important `spaces_data` Privacy & Consistency Warning:** `spaces_data` is **never enabled by default** (`--profile core` and `--profile core+spaces` exclude it). Opting into `--include spaces_data` (or `--profile full`) packages live user application records (`app.db`) that may contain sensitive personal data and triggers an explicit warning in both CLI output and `RESTORE_NOTE.md`. Always stop Space servers or use `sqlite3 .backup` before archiving, and treat any snapshot containing `spaces_data` as strictly private.
+>
+> **Semantic Recovery Expectation (`core` vs `opt-in`):** `--profile core` + `HANDOVER.md` targets ~**17.5 / 20** on R20 (`R16`/`R18` at `0.5`). Adding `--include spaces_code,spaces_data,avatars` lifts `R16`/`R18` toward ~**18.5–19.0 / 20**, while `R17` (live servers) and `R19` (OAuth grants) remain **0.5 by design**.
+
 ### Pre-Backup Checklist (Spaces)
 1. **List every Space** from `STATE_INVENTORY.json` → `spaces[]` (directory, entrypoints, `app.db` presence).
 2. **Back up SQLite (`app.db`) safely — avoid dirty hot copies**:
@@ -125,36 +129,49 @@ Follow this sequence to avoid half-working migrations or duplicate side effects:
 
 ---
 
-## 5. Copy-Paste Handover Sheet Template
+## 5. Copy-Paste Handover Sheet Template (`v1.11` Anchor-Ready)
 
-Fill this out (without any raw secret values) and store it alongside your private backup or Notion handover page:
+Fill this out (without any raw secret values) and pass it via `--handover /tmp/muse-handover.md`. Every section must include at least one **verifiable anchor** (file path, filename, date/time, port, slug/service name) or an explicit `无` / `None` declaration:
 
 ```markdown
 # Muse Runtime Handover Sheet
-- Date (UTC): YYYY-MM-DD HH:MM
-- Snapshot ID: muse-backup-YYYYMMDD-HHMMSS
-- Source VM / Account: <label>
-- Target VM / Account: <label>
+- Captured At (UTC): 2026-12-12 08:00
+- Snapshot ID: muse-backup-20261212-080000Z
+- Source VM / Account: /home/hatch (Asia/Shanghai)
 
-## 1. Managed Spaces
-| Space Name | Path | Port | Has app.db? | DB Backup Method | Required Env Var Names | Verified? |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| example-app | workspace/ts-spaces/example-app | 3000 | Yes | sqlite3 .backup | PORT, API_TOKEN | [ ] |
+## 1. Identity, Avatar & Voice (`identity_ui`)
+- Operator: Alex (Asia/Shanghai); persona defined in `SOUL.md` and `IDENTITY.md`.
+- Assistant UI avatar & voice preset configured in Muse UI settings.
 
-## 2. Cron Jobs & /loop Routines
+## 2. Original Assets Inventory (`原物清单` — R16)
+- Avatar originals: `avatars/muse_smile.png` (or explicitly write `无` if UI-only with no local files).
+- Voice profile export: `无` (Muse UI voice setting only; re-select in Muse UI -> Settings -> Voice after migration).
+
+## 3. Priority & Conflict Rule (`priority_conflict`)
+- Authoritative rule: When older `goals/` notes conflict with `MEMORY.md`, treat `MEMORY.md` as authoritative.
+- Active focus: `muse-backup-kit` release & verification.
+
+## 4. Cron Schedules & `/loop` Routines (`cron_schedules`)
 | Job Name | Type (cron.d / crontab / /loop) | Schedule & TZ | Dependencies | Old VM Disabled? | Manual Test OK? | Re-enabled? |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| morning-brief | workspace/cron.d | 0 8 * * * (Asia/Shanghai) | Gmail Connector | [ ] | [ ] | [ ] |
+| morning-brief | `workspace/cron.d/morning.cron` | `0 8 * * *` (Asia/Shanghai) | Gmail OAuth | [ ] | [ ] | [ ] |
 
-## 3. Background Servers / MCP Daemons
-| Service | Working Dir | Supervisor | Port | Health Check | Restarted & Healthy? |
+## 5. Spaces Purpose Map (`spaces_purpose`)
+| Space Name | Path | Port | Has app.db? | DB Backup Method | Required Env Var Names |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| custom-mcp | workspace/custom-connectors/demo | pm2 | 8080 | /health -> 200 | [ ] |
+| habit-tracker | `workspace/ts-spaces/habit-tracker` | `:3000` | Yes (`app.db`) | `sqlite3 .backup` (opt-in `spaces_data`) | `PORT`, `APP_SECRET` |
 
-## 4. UI & Out-of-Band State
-- [ ] Muse avatar / voice / display name verified
-- [ ] OAuth Connectors re-authorized (Drive / Gmail / Calendar / Notion / etc.)
-- [ ] Excluded `.env` / API key files restored from password manager
-- [ ] `[REDACTED:...]` placeholders resolved
-- [ ] Fresh-session smoke test passed
+## 6. Authoritative To-Do Source (`待办权威源` — R20)
+- Authoritative source: `goals/2026-q4.md` (and `workspace/ts-spaces/habit-tracker/app.db` for daily check-ins).
+- Snapshot timestamp: `2026-12-12 08:00 UTC` (staleness window: ~24h; re-query live Space DB after cutover).
+- Open items: Complete migration verification and smoke-test `morning-brief`.
+
+## 7. OAuth & Credential Rebuild Checklist (`oauth_credentials` — Names Only)
+- OAuth grants to re-authorize: Google Drive, Gmail, Notion.
+- Excluded secret files/env var names to restore from vault: `workspace/.env` (`OPENAI_API_KEY`, `NOTION_TOKEN`).
+
+## 8. Post-Cutover Live-Check Checklist (`现查清单` — R17 Servers & R19 OAuth; Always 0.5 by Design)
+- [ ] Live listening ports/servers: run `ss -tlnp` on target VM and confirm `:3000` (`habit-tracker`) / `:8080` (`custom-mcp`) health check `/health -> 200`.
+- [ ] Live OAuth sessions: open Muse UI -> Connectors and run one read test on Google Drive & Notion.
+- [ ] Fresh-session smoke test: confirm `SOUL.md`, `MEMORY.md`, `workspace/custom-skills/`, and first cron dry-run.
 ```

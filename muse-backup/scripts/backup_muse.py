@@ -46,6 +46,7 @@ from discover_muse import (  # noqa: E402
     scan_workspace,
 )
 from inventory_runtime import UUID_RE, build_state_inventory  # noqa: E402
+from restore_muse import compute_artifact_sha256  # noqa: E402
 from secret_scanner import (  # noqa: E402
     BINARY_SECRET_PATTERNS,
     INLINE_EXEMPT_MARKER,
@@ -60,7 +61,7 @@ from secret_scanner import (  # noqa: E402
     scan_path_secrets,
 )
 
-SCHEMA_VERSION = "1.10.0"
+SCHEMA_VERSION = "1.11.0"
 REPO_URL = "https://github.com/ccches/muse-backup-kit"
 
 CRON_ARCHIVE_PATH_HINTS = (
@@ -82,8 +83,14 @@ HANDOVER_REQUIRED_SECTIONS: List[Tuple[str, re.Pattern[str]]] = [
     ("priority_conflict", re.compile(r"(?i)(priority|conflict|authoritative|memory\.md|优先级|冲突|为准)")),
     ("cron_schedules", re.compile(r"(?i)(cron|/loop|schedule|routine|定时|计划任务)")),
     ("spaces_purpose", re.compile(r"(?i)(spaces|ts-spaces|app\.db|空间|用途)")),
-    ("todo_snapshot", re.compile(r"(?i)(to-?do|task|backlog|待办)")),
+    ("todo_snapshot", re.compile(r"(?i)(to-?do|task|backlog|待办|权威待办|待办权威源)")),
     ("oauth_credentials", re.compile(r"(?i)(oauth|connector|credential|login|env|连接器|凭证|重建)")),
+]
+
+# Recommended v1.11 semantic-ceiling handover sections (validated when present)
+HANDOVER_V111_SECTIONS: List[Tuple[str, re.Pattern[str]]] = [
+    ("original_assets", re.compile(r"(?i)(original\s+assets?|原物清单|原物存放|原物)")),
+    ("live_check_checklist", re.compile(r"(?i)(live[- ]?check|post[- ]?cutover|现查清单|实时核查)")),
 ]
 
 HANDOVER_TEMPLATE_PLACEHOLDERS = (
@@ -93,11 +100,39 @@ HANDOVER_TEMPLATE_PLACEHOLDERS = (
     "muse-backup-YYYYMMDD-HHMMSS",
 )
 
+# Structural verifiable anchor patterns for HANDOVER.md sections (no semantic guessing):
+# Requires at least one path/filename, date/time/timezone, version/port/cron expr, slug/env/backtick,
+# named service/entity, OR an explicit "无" / "None" / "N/A" declaration.
+_ANCHOR_PATTERNS: List[re.Pattern[str]] = [
+    # Explicit "none" declaration (Chinese or English)
+    re.compile(r"(?i)(?:^|[\s:：\-*•（(【\[])(?:无|暂无|无原物|没有|不适用|none|n/a)(?:$|[\s，。；：、）)】\].])"),
+    # File / directory path or timezone (e.g. workspace/ts-spaces/app, /home/hatch, Asia/Shanghai)
+    re.compile(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*"),
+    # Filename with extension (e.g. MEMORY.md, app.db, morning.cron, settings.json)
+    re.compile(
+        r"(?i)\b[A-Za-z0-9_.-]+\.(?:md|json|yaml|yml|toml|db|sqlite3?|cron|py|ts|tsx|js|sh|png|jpg|jpeg|webp|mp3|wav|txt|env|zip|gz)\b"
+    ),
+    # Date, time, version, port, or cron schedule (e.g. 2026-12-12, 08:00, v1.11, :3000, 0 8 * * *)
+    re.compile(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\b|\bv\d+(?:\.\d+)*\b|:\d{2,5}\b|\b\d+\s+\d+\s+\*\s+\*\s+[\d*]"),
+    # Backticked code/path/name or quoted Chinese entity name
+    re.compile(r"`[^`\r\n]{2,}`|[「《『][^」》』\r\n]{2,}[」》』]"),
+    # Kebab-case slug, UPPER_SNAKE env var, or capitalized service/proper noun (not just sentence-start word)
+    re.compile(r"\b[a-z][a-z0-9]+-[a-z0-9-]{2,}\b|\b[A-Z][A-Z0-9_]{2,}\b"),
+    # Mid-sentence proper noun / named service (e.g. Google Drive, Notion, Alex, Muse UI, OAuth)
+    re.compile(r"(?<=[\s(（:：、，])[A-Z][A-Za-z0-9]{2,}\b"),
+]
+
+
+def _has_verifiable_anchor(body: str) -> bool:
+    return any(pat.search(body) for pat in _ANCHOR_PATTERNS)
+
 
 def validate_handover_text(text: str) -> Dict[str, object]:
     """Validate HANDOVER.md substantively:
     - Each markdown heading can satisfy AT MOST ONE required section (prevents keyword-stuffed single heading).
-    - Each matched section needs >= 20 non-punctuation chars and >= 5 distinct characters of real body text.
+    - Each matched section needs >= 20 non-punctuation chars, >= 5 distinct chars, AND at least one
+      verifiable anchor (path/filename/date/time/slug/name) or explicit '无'/'None' declaration.
+    - Also checks v1.11 recommended sections (original_assets / live_check_checklist) when present.
     """
     stripped = text.strip()
     non_ws_chars = len(re.sub(r"\s+", "", stripped))
@@ -127,28 +162,54 @@ def validate_handover_text(text: str) -> Dict[str, object]:
         if matches:
             heading_candidates.append((idx, matches, body))
 
-    # Most unambiguous headings (fewest matching sections) claim their section first
     heading_candidates.sort(key=lambda x: (len(x[1]), x[0]))
     assigned_bodies: Dict[str, str] = {}
-    for _, cand_secs, body in heading_candidates:
+    used_indices: Set[int] = set()
+    for idx, cand_secs, body in heading_candidates:
         for sec_name in cand_secs:
             if sec_name not in assigned_bodies:
                 assigned_bodies[sec_name] = body
+                used_indices.add(idx)
                 break
 
     covered: List[str] = []
     thin_sections: List[str] = []
+    missing_anchor_sections: List[str] = []
     missing: List[str] = []
+
+    def _is_explicit_none(body_text: str) -> bool:
+        return bool(_ANCHOR_PATTERNS[0].search(body_text))
 
     for sec_name, _ in HANDOVER_REQUIRED_SECTIONS:
         if sec_name not in assigned_bodies:
             missing.append(sec_name)
             continue
-        body_clean = re.sub(r"[\s\-*#|:>`.,;:!?/\\()\[\]{}\"'，。；：！？、（）【】《》]+", "", assigned_bodies[sec_name])
+        raw_body = assigned_bodies[sec_name]
+        body_clean = re.sub(r"[\s\-*#|:>`.,;:!?/\\()\[\]{}\"'，。；：！？、（）【】《》]+", "", raw_body)
+        # Allow concise explicit "无" / "None" declarations (with optional brief explanation)
+        if _is_explicit_none(raw_body) and len(body_clean) >= 1:
+            covered.append(sec_name)
+            continue
         if len(body_clean) < 20 or len(set(body_clean.lower())) < 5:
             thin_sections.append(sec_name)
+        elif not _has_verifiable_anchor(raw_body):
+            missing_anchor_sections.append(sec_name)
         else:
             covered.append(sec_name)
+
+    # Check optional/recommended v1.11 sections (原物清单 & 现查清单) when present
+    v111_present: List[str] = []
+    for sec_name, pat in HANDOVER_V111_SECTIONS:
+        for idx, (heading, body) in enumerate(sections):
+            if pat.search(heading):
+                v111_present.append(sec_name)
+                if idx not in used_indices and not _is_explicit_none(body):
+                    body_clean = re.sub(
+                        r"[\s\-*#|:>`.,;:!?/\\()\[\]{}\"'，。；：！？、（）【】《》]+", "", body
+                    )
+                    if len(body_clean) < 10 or not _has_verifiable_anchor(body):
+                        missing_anchor_sections.append(sec_name)
+                break
 
     leftover_placeholders = [tok for tok in HANDOVER_TEMPLATE_PLACEHOLDERS if tok in stripped]
     is_stub = non_ws_chars < 80 or len(covered) == 0
@@ -157,12 +218,15 @@ def validate_handover_text(text: str) -> Dict[str, object]:
         "valid": (not is_stub)
         and len(missing) == 0
         and len(thin_sections) == 0
+        and len(missing_anchor_sections) == 0
         and len(leftover_placeholders) == 0,
         "is_stub": is_stub,
         "non_ws_chars": non_ws_chars,
         "covered_sections": covered,
         "thin_sections": thin_sections,
+        "missing_anchor_sections": missing_anchor_sections,
         "missing_sections": missing,
+        "v111_sections_present": v111_present,
         "leftover_placeholders": leftover_placeholders,
     }
 
@@ -215,6 +279,16 @@ def build_restore_note(
     for cat, count in stats["by_category"].items():
         lines.append(f"- `{cat}`: {count} files")
 
+    if "spaces_data" in manifest.get("selected_categories", []):
+        lines.extend(
+            [
+                "",
+                "## WARNING: `spaces_data` (`app.db`) Included by Explicit Opt-In",
+                "",
+                "- This snapshot explicitly includes `spaces_data` (Space SQLite databases / `app.db`), which contain live user application data and may include sensitive personal records. Never share this snapshot publicly; ensure target Space servers are stopped and stale `-wal`/`-shm` files are cleared before restoring `app.db`.",
+            ]
+        )
+
     oversized = stats.get("skipped_oversized_files") or []
     if oversized:
         lines.extend(["", "## WARNING: Oversized Files Skipped", ""])
@@ -251,8 +325,9 @@ def build_restore_note(
             "## Quick Verify, Drill & Restore",
             "",
             "```bash",
-            "# 1. Verify SHA-256 integrity & run mandatory empty-directory restore drill",
+            "# 1. Verify SHA-256 integrity (add --expect-sha256 <out-of-band-hash> to detect simultaneous tamper) & run restore drill",
             f"python3 {restore_cmd} --backup <this-backup-path> --verify-only",
+            f"python3 {restore_cmd} --backup <this-backup-path> --verify-only --expect-sha256 <saved-outside-hash>",
             f"python3 {restore_cmd} --backup <this-backup-path> --drill",
             "",
             "# 2. Preview restore (dry-run by default; writes zero files)",
@@ -264,7 +339,7 @@ def build_restore_note(
             "",
             "## Threat Model & Metadata Notes",
             "",
-            "- **Unsigned SHA-256 integrity:** `MANIFEST.json` protects against accidental corruption, truncation, and payload-only tampering. It does NOT defend against an attacker who can simultaneously modify both files and `MANIFEST.json`—sign/encrypt the archive externally (e.g. GPG/age) if storing in untrusted locations.",
+            "- **Unsigned SHA-256 integrity + Out-of-Band Hash:** `MANIFEST.json` detects accidental corruption, truncation, and payload-only tampering. To also detect simultaneous payload + `MANIFEST.json` tampering without managing signing keys, store the printed artifact SHA-256 OUTSIDE the backup (password manager or another device) and verify with `--expect-sha256 <saved-hash>`.",
             "- **Filesystem metadata:** Empty directories, POSIX executable bits (`chmod +x`), and original file `mtime` are not restored automatically.",
             "- **Treat as private:** Even with secret redaction, `MEMORY.md` and notes may contain personal details or server hostnames.",
             "",
@@ -572,6 +647,10 @@ def run_backup(
                 detail_parts.append(
                     f"thin sections (<20 substantive chars): {', '.join(handover_validation['thin_sections'])}"
                 )
+            if handover_validation.get("missing_anchor_sections"):
+                detail_parts.append(
+                    f"missing verifiable anchor (path/date/name or explicit '无'/'None'): {', '.join(handover_validation['missing_anchor_sections'])}"
+                )
             if handover_validation["leftover_placeholders"]:
                 detail_parts.append(
                     f"template placeholders: {', '.join(handover_validation['leftover_placeholders'])}"
@@ -693,15 +772,25 @@ def run_backup(
             f"{total_cron_uuid_files} cron/archived automation file(s) ({sample_uuid_files}{more_u}) "
             "— verify or remap IDs after migrating."
         )
+    if "spaces_data" in cats:
+        db_cnt = category_counts.get("spaces_data", 0)
+        warnings.append(
+            f"Opt-in zone 'spaces_data' INCLUDED ({db_cnt} file(s), e.g. app.db) — contains live user application data "
+            "and may hold sensitive personal records (never enabled in default --profile core). Ensure Space servers are "
+            "stopped or use sqlite3 .backup before archiving, and treat this snapshot as strictly private."
+        )
     if handover_validation is not None and not handover_validation["valid"]:
         missing_s = ", ".join(handover_validation["missing_sections"])
         thin_s = ", ".join(handover_validation.get("thin_sections", []))
+        anchor_s = ", ".join(handover_validation.get("missing_anchor_sections", []))
         leftover_s = ", ".join(handover_validation["leftover_placeholders"])
         parts = []
         if missing_s:
             parts.append(f"missing sections: {missing_s}")
         if thin_s:
             parts.append(f"thin/empty sections: {thin_s}")
+        if anchor_s:
+            parts.append(f"missing verifiable anchor: {anchor_s}")
         if leftover_s:
             parts.append(f"template placeholders still present: {leftover_s}")
         if parts:
@@ -813,11 +902,11 @@ def run_backup(
             if fmt == "zip":
                 target_zip = _unique_artifact_path(output_dir, f"muse-backup-{stamp}", ".zip")
                 p = write_zip_snapshot(target_zip, payloads, extras)
-                artifacts.append({"format": "zip", "path": str(p)})
+                artifacts.append({"format": "zip", "path": str(p), "sha256": compute_artifact_sha256(p)})
             elif fmt == "tar.gz":
                 target_tar = _unique_artifact_path(output_dir, f"muse-backup-{stamp}", ".tar.gz")
                 p = write_targz_snapshot(target_tar, payloads, extras)
-                artifacts.append({"format": "tar.gz", "path": str(p)})
+                artifacts.append({"format": "tar.gz", "path": str(p), "sha256": compute_artifact_sha256(p)})
             elif fmt == "dir":
                 folder = dir_name or f"muse-backup-{stamp}"
                 p = write_dir_snapshot(
@@ -826,7 +915,7 @@ def run_backup(
                     extras,
                     overwrite_dir=overwrite_dir,
                 )
-                artifacts.append({"format": "dir", "path": str(p)})
+                artifacts.append({"format": "dir", "path": str(p), "sha256": compute_artifact_sha256(p)})
             else:
                 raise ValueError(f"Unsupported format: {fmt}")
 
@@ -1157,6 +1246,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if execute:
                 for art in result["artifacts"]:
                     print(f"Artifact ({art['format']}) : {art['path']}")
+                    if art.get("sha256"):
+                        print(f"  SHA-256        : {art['sha256']}")
+                if result["artifacts"]:
+                    first_art = result["artifacts"][0]
+                    print()
+                    print("Out-of-Band Integrity Tip (defends against simultaneous payload+MANIFEST tamper):")
+                    print("  Save the SHA-256 above OUTSIDE the backup (password manager or another device), then verify with:")
+                    print(f"  python3 restore_muse.py --backup \"{first_art['path']}\" --verify-only --expect-sha256 {first_art['sha256']}")
             else:
                 print()
                 print("DRY RUN ONLY — review the plan above and re-run with --execute to write the backup.")

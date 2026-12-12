@@ -29,13 +29,18 @@
 | `R13` | Tools & Configs | Non-secret configs & tool notes (`TOOLS.md`, `config/`) | `1.0` | Credentials excluded by design |
 | `R14` | Spaces Map | Space slugs, entrypoints, DB locations & 1-line purpose (`STATE_INVENTORY.json`, `HANDOVER.md`) | `1.0` | Metadata only under `core` |
 | `R15` | Credential Names | Rebuild checklist of required secret/env var names without raw values (`HANDOVER.md`) | `1.0` | Never raw secret values |
-| `R16` | UI Avatar & Voice | Assistant visual avatar assets & Muse UI voice setting | `0.5` | Design limit in `core` (`avatars/` is opt-in; UI voice is out-of-band) |
-| `R17` | Live Servers | Running background processes, live ports & external server state | `0.5` | Design limit (ephemeral runtime state; check live after cutover) |
-| `R18` | Spaces Code & Data | Full Space source code (`ts-spaces/`) & `app.db` stateful records | `0.5` | Design limit in `core` (opt-in via `--include spaces_code` / `spaces_data`) |
-| `R19` | OAuth Grants | Live OAuth session status for Google/Notion/etc. connectors | `0.5` | Design limit (must re-authorize in Muse UI; never backed up) |
-| `R20` | Authoritative To-Do | Live up-to-date task state stored outside markdown (e.g. Space DB) | `0.5` | Design limit in `core` (snapshot in `HANDOVER.md` ages over time) |
+| `R16` | UI Avatar & Voice | Assistant visual avatar assets & Muse UI voice setting | `0.5` | Design limit in `core` (`avatars/` is opt-in; fill `原物清单` in `HANDOVER.md` with original path or explicit `无`) |
+| `R17` | Live Servers | Running background processes, live ports & external server state | `0.5` | **Always `0.5` by design** (ephemeral runtime state is never packed; use `现查清单` in `HANDOVER.md` after cutover) |
+| `R18` | Spaces Code & Data | Full Space source code (`ts-spaces/`) & `app.db` stateful records | `0.5` | Design limit in `core` (lifts to `1.0` with explicit opt-in `--include spaces_code,spaces_data`, with privacy/consistency warning) |
+| `R19` | OAuth Grants | Live OAuth session status for Google/Notion/etc. connectors | `0.5` | **Always `0.5` by design** (OAuth tokens are never backed up; use `现查清单` in `HANDOVER.md` to re-authorize live) |
+| `R20` | Authoritative To-Do | Live up-to-date task state stored outside markdown (e.g. Space DB) | `0.5` | Design limit in `core` (fill `待办权威源` with authoritative source + capture timestamp + expiry window; lifts with `spaces_data` if DB-backed) |
 
-**Expected `--profile core` + `HANDOVER.md` ceiling:** **`17.5 / 20` (87.5%)** (`R01`–`R15` = 15.0, `R16`–`R20` = 2.5).
+### Expected Score Ceilings (`core` vs `opt-in` / `full`)
+
+| Backup Scope | Expected R20 Score | What Lifts vs What Stays `0.5` |
+| :--- | :---: | :--- |
+| `--profile core` + `HANDOVER.md` | **17.5 / 20 (87.5%)** | `R01`–`R15` = `15.0`, `R16`–`R20` = `2.5` (safe minimal default; never includes `app.db` or media) |
+| `--profile core --include spaces_code,spaces_data,avatars` + v1.11 `HANDOVER.md` (or `--profile full`) | **18.5–19.0 / 20 (92.5–95.0%)** | `R16` (if local originals exist), `R18` (Spaces code + `app.db`), and DB-backed `R20` lift; **`R17` (live servers) & `R19` (OAuth grants) ALWAYS remain `0.5` by design** |
 
 ## Run Log Template
 

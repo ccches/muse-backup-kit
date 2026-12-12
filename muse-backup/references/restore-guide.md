@@ -20,18 +20,26 @@ Use `scripts/restore_muse.py` to verify a backup snapshot and restore it into th
 Always run integrity verification before touching any target workspace:
 
 ```bash
+# Standard manifest SHA-256 verification
 python3 scripts/restore_muse.py --backup "<path-to-backup>" --verify-only
+
+# Stronger: compare against the out-of-band artifact SHA-256 saved outside the backup
+python3 scripts/restore_muse.py \
+  --backup "<path-to-backup>" \
+  --verify-only \
+  --expect-sha256 "<64-hex-sha256-saved-at-backup-time>"
 ```
 
 What this checks:
 - `MANIFEST.json` exists and is valid JSON.
 - Every file listed in `MANIFEST.json` is present inside `files/` and matches its recorded SHA-256 digest and byte size.
-- `STATE_INVENTORY.json`, `tools/restore_muse.py` (bundled self-contained restore script), and `HANDOVER.md` (if included) match their recorded SHA-256 digests.
-- No unexpected extra files exist inside `files/`.
-- No path traversal entries (`..`, absolute paths, drive prefixes) exist.
+- `STATE_INVENTORY.json`, `RESTORE_NOTE.md`, `tools/restore_muse.py` (bundled self-contained restore script), and `HANDOVER.md` (if included) match their recorded SHA-256 digests.
+- No unexpected unregistered files exist anywhere in the archive (root, `files/`, `tools/`, or subdirs).
+- No path traversal (`..`), absolute paths (`/`, `C:`), backslashes, duplicate archive entries, or symlinks exist.
+- When `--expect-sha256` is passed: verifies the entire outer artifact SHA-256 (`.zip`/`.tar.gz` file hash or canonical `dir` digest) matches the digest saved outside the backup.
 
 > **Threat Model & Metadata Notes:**
-> - **Unsigned SHA-256:** `MANIFEST.json` detects accidental corruption, truncation, and payload-only tampering, but cannot detect an attacker who modifies both payload files and `MANIFEST.json` simultaneously. Sign or encrypt archives externally (e.g., GPG/age) before storing in untrusted locations.
+> - **Unsigned SHA-256 + Out-of-Band `--expect-sha256`:** Without `--expect-sha256`, `MANIFEST.json` detects accidental corruption, truncation, and payload-only tampering, but cannot detect an attacker who rewrites both payload files and `MANIFEST.json` simultaneously. Saving the printed artifact SHA-256 outside the backup (password manager or another device) and passing `--expect-sha256` defeats simultaneous tampering with zero key management. Still encrypt archives externally (e.g., GPG/age) before cloud storage.
 > - **Metadata limitations:** Empty directories, POSIX executable bits (`chmod +x`), and original file `mtime` are not preserved automatically. Re-apply `chmod +x` on helper/cron scripts after restore.
 
 ### 2. Dry-Run Against the Target Workspace (Default)

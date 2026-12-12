@@ -19,6 +19,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -28,9 +29,62 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_artifact_sha256(backup_path: Path) -> str:
+    """Compute a deterministic out-of-band SHA-256 digest for any backup artifact.
+
+    - For .zip / .tar.gz files: exact raw file SHA-256 (matches standard `sha256sum <file>`).
+    - For directory snapshots: canonical SHA-256 over sorted `<rel_posix>\\0<file_sha256>\\n`
+      for every non-.git regular file (including MANIFEST.json and all files/*).
+    """
+    resolved = backup_path.expanduser().resolve()
+    if resolved.is_file():
+        return sha256_file(resolved)
+    if resolved.is_dir():
+        h = hashlib.sha256()
+        rel_files: List[Tuple[str, Path]] = []
+        for root, dirs, files in os.walk(resolved, topdown=True, followlinks=False):
+            dirs[:] = [d for d in sorted(dirs) if d != ".git" and not (Path(root) / d).is_symlink()]
+            for fname in sorted(files):
+                fp = Path(root) / fname
+                if fp.is_symlink():
+                    continue
+                rel_files.append((fp.relative_to(resolved).as_posix(), fp))
+        rel_files.sort(key=lambda x: x[0])
+        for rel_posix, fp in rel_files:
+            h.update(f"{rel_posix}\0{sha256_file(fp)}\n".encode("utf-8"))
+        return h.hexdigest()
+    raise FileNotFoundError(f"Backup path not found: {resolved}")
+
+
+def normalize_expected_sha256(raw_value: Optional[str]) -> Optional[str]:
+    if raw_value is None:
+        return None
+    cleaned = raw_value.strip().lower()
+    if cleaned.startswith("sha256:"):
+        cleaned = cleaned[len("sha256:") :].strip()
+    if not HEX64_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid --expect-sha256 value: expected 64 hex characters (got {len(cleaned)} chars)."
+        )
+    return cleaned
 
 
 def validate_safe_rel_path(rel_path: str) -> PurePosixPath:
@@ -209,13 +263,31 @@ class BackupReader:
     def list_all_entry_paths(self) -> List[str]:
         return sorted(self._entries.keys())
 
+    def compute_artifact_sha256(self) -> str:
+        return compute_artifact_sha256(self.backup_path)
 
-def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
+
+def verify_backup(
+    reader: BackupReader,
+    expect_sha256: Optional[str] = None,
+) -> Tuple[bool, Dict[str, object]]:
+    expected_outer_sha = normalize_expected_sha256(expect_sha256)
+    actual_outer_sha = reader.compute_artifact_sha256()
+    outer_sha_matched: Optional[bool] = None
+
     manifest = reader.read_manifest()
     entries = manifest.get("files", [])
     errors: List[str] = []
     verified_count = 0
     manifest_paths: Set[str] = set()
+
+    if expected_outer_sha is not None:
+        outer_sha_matched = actual_outer_sha == expected_outer_sha
+        if not outer_sha_matched:
+            errors.append(
+                f"Artifact SHA-256 mismatch (possible simultaneous tamper): "
+                f"expected {expected_outer_sha[:16]}..., got {actual_outer_sha[:16]}..."
+            )
 
     # 1. Fail on any unsafe archive member (traversal, absolute path, backslash, symlink, duplicate)
     for unsafe_msg in reader.unsafe_entries:
@@ -325,6 +397,9 @@ def verify_backup(reader: BackupReader) -> Tuple[bool, Dict[str, object]]:
         "valid": len(errors) == 0,
         "snapshot_id": manifest.get("snapshot_id"),
         "created_at_utc": manifest.get("created_at_utc"),
+        "artifact_sha256": actual_outer_sha,
+        "artifact_sha256_expected": expected_outer_sha,
+        "artifact_sha256_matched": outer_sha_matched,
         "has_state_inventory": reader.read_state_inventory_bytes() is not None,
         "has_restore_note": reader.read_entry_bytes("RESTORE_NOTE.md") is not None,
         "has_bundled_restore_script": reader.read_entry_bytes("tools/restore_muse.py") is not None,
@@ -346,12 +421,13 @@ def restore_backup(
     safety_backup: bool = True,
     strict_target: bool = False,
     restore_handover: bool = True,
+    expect_sha256: Optional[str] = None,
 ) -> Tuple[int, Dict[str, object]]:
     reader = BackupReader(backup_path)
     manifest = reader.read_manifest()
 
     if not skip_verify:
-        ok, verify_report = verify_backup(reader)
+        ok, verify_report = verify_backup(reader, expect_sha256=expect_sha256)
         if not ok:
             return 2, {"status": "verification_failed", "verification": verify_report}
     else:
@@ -477,7 +553,11 @@ def restore_backup(
     return 0, result
 
 
-def drill_restore(backup_path: Path, categories: Optional[Sequence[str]] = None) -> Tuple[int, Dict[str, object]]:
+def drill_restore(
+    backup_path: Path,
+    categories: Optional[Sequence[str]] = None,
+    expect_sha256: Optional[str] = None,
+) -> Tuple[int, Dict[str, object]]:
     """Perform a real end-to-end restore drill into an isolated temporary empty directory,
     verify every restored file's SHA-256 on disk, and automatically clean up the temp dir.
     """
@@ -491,6 +571,7 @@ def drill_restore(backup_path: Path, categories: Optional[Sequence[str]] = None)
             skip_verify=False,
             safety_backup=False,
             strict_target=True,
+            expect_sha256=expect_sha256,
         )
         if code != 0:
             return code, {"status": "drill_failed", "details": res}
@@ -501,6 +582,8 @@ def drill_restore(backup_path: Path, categories: Optional[Sequence[str]] = None)
         return 0, {
             "status": "drill_passed",
             "snapshot_id": res.get("snapshot_id"),
+            "artifact_sha256": res["verification"].get("artifact_sha256"),
+            "artifact_sha256_matched": res["verification"].get("artifact_sha256_matched"),
             "verified_files": res["verification"]["verified_files"],
             "verified_extras": res["verification"].get("verified_extras", []),
             "restored_to_empty_dir": len(restored_files),
@@ -521,6 +604,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--backup", required=True, help="Path to backup (.zip, .tar.gz, or directory).")
     parser.add_argument("--target", help="Target workspace directory to restore into.")
     parser.add_argument("--verify-only", action="store_true", help="Only verify MANIFEST.json SHA-256 hashes.")
+    parser.add_argument(
+        "--expect-sha256",
+        help="Optional out-of-band 64-hex SHA-256 digest saved outside the backup to detect simultaneous payload+MANIFEST tampering.",
+    )
     parser.add_argument(
         "--drill",
         action="store_true",
@@ -563,7 +650,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.verify_only:
             reader = BackupReader(backup_path)
-            ok, report = verify_backup(reader)
+            ok, report = verify_backup(reader, expect_sha256=args.expect_sha256)
             if args.json:
                 print(json.dumps(report, indent=2, ensure_ascii=False))
             else:
@@ -578,13 +665,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(
                     f"Verified Files : {report['verified_files']} / {report['expected_files']} payload files{extras_str}"
                 )
+                sha_note = (
+                    "MATCHED out-of-band --expect-sha256"
+                    if report.get("artifact_sha256_matched") is True
+                    else (
+                        "MISMATCH against --expect-sha256"
+                        if report.get("artifact_sha256_matched") is False
+                        else "unsigned manifest; pass --expect-sha256 <saved-hash> to detect simultaneous tamper"
+                    )
+                )
+                print(f"Artifact SHA256: {report.get('artifact_sha256')} ({sha_note})")
                 for err in report["errors"]:
                     print(f"  ERROR: {err}")
             return 0 if ok else 2
 
         if args.drill:
             cats = [c.strip() for c in args.categories.split(",") if c.strip()] if args.categories else None
-            code, report = drill_restore(backup_path, categories=cats)
+            code, report = drill_restore(backup_path, categories=cats, expect_sha256=args.expect_sha256)
             if args.json:
                 print(json.dumps(report, indent=2, ensure_ascii=False))
             else:
@@ -616,6 +713,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             safety_backup=not args.no_safety_backup,
             strict_target=args.strict_target,
             restore_handover=not args.no_restore_handover,
+            expect_sha256=args.expect_sha256,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

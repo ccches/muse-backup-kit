@@ -1091,7 +1091,7 @@ class MuseBackupKitV13Tests(unittest.TestCase):
             stuffed_ho = base / "stuffed-handover.md"
             stuffed_ho.write_text(
                 "## Identity Priority Conflict Cron Spaces Todo OAuth Credentials\n"
-                "This single heading tries to stuff all six required sections into one block of text to game validation.\n",
+                "This single heading mentions MEMORY.md and tries to stuff all six required sections into one block.\n",
                 encoding="utf-8",
             )
             stuffed_res = run_cli(
@@ -1455,6 +1455,213 @@ class MuseBackupKitV13Tests(unittest.TestCase):
         ti.type = tarfile.SYMTYPE
         ti.linkname = target
         return ti
+
+    def test_v111_expect_sha256_spaces_data_warning_and_handover_anchors(self) -> None:
+        import hashlib
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "hatch-v111"
+            out = base / "out"
+            (ws / "workspace" / "custom-skills").mkdir(parents=True)
+            (ws / "workspace" / "ts-spaces" / "habit-tracker").mkdir(parents=True)
+            (ws / "SOUL.md").write_text("# Soul\nConcise.\n", encoding="utf-8")
+            (ws / "MEMORY.md").write_text("# Memory\nBaseline v1.11.\n", encoding="utf-8")
+            (ws / "workspace" / "ts-spaces" / "habit-tracker" / "app.db").write_text("SQLite mock", encoding="utf-8")
+
+            # 1. Backup with --include spaces_data emits explicit app.db warning + out-of-band SHA-256
+            bak_cli = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ws),
+                "--output",
+                str(out),
+                "--profile",
+                "core",
+                "--include",
+                "spaces_data",
+                "--format",
+                "zip,dir",
+                "--dir-name",
+                "v111-snap",
+                "--secret-mode",
+                "strict",
+                "--execute",
+            )
+            self.assertEqual(bak_cli.returncode, 0, bak_cli.stderr)
+            self.assertIn("SHA-256", bak_cli.stdout)
+            self.assertIn("--expect-sha256", bak_cli.stdout)
+            self.assertIn("spaces_data", bak_cli.stdout)
+
+            bak_j = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ws),
+                "--output",
+                str(out),
+                "--profile",
+                "core",
+                "--include",
+                "spaces_data",
+                "--format",
+                "zip,dir",
+                "--dir-name",
+                "v111-snap-j",
+                "--secret-mode",
+                "strict",
+                "--execute",
+                "--json",
+            )
+            self.assertEqual(bak_j.returncode, 0, bak_j.stderr)
+            b_data = json.loads(bak_j.stdout)
+            self.assertTrue(any("spaces_data" in w and "app.db" in w for w in b_data["warnings"]))
+
+            arts = {a["format"]: a for a in b_data["artifacts"]}
+            zip_path = Path(arts["zip"]["path"])
+            zip_sha = arts["zip"]["sha256"]
+            dir_path = Path(arts["dir"]["path"])
+            dir_sha = arts["dir"]["sha256"]
+
+            # Archive SHA-256 MUST equal standard file sha256sum
+            self.assertEqual(zip_sha, hashlib.sha256(zip_path.read_bytes()).hexdigest())
+            self.assertIn("spaces_data", (dir_path / "RESTORE_NOTE.md").read_text(encoding="utf-8"))
+
+            # Verify & drill with matching --expect-sha256 (including sha256: prefix & uppercase)
+            v_ok = run_cli(
+                RESTORE,
+                "--backup",
+                str(zip_path),
+                "--verify-only",
+                "--expect-sha256",
+                f"sha256:{zip_sha.upper()}",
+                "--json",
+            )
+            self.assertEqual(v_ok.returncode, 0, v_ok.stderr)
+            self.assertTrue(json.loads(v_ok.stdout)["artifact_sha256_matched"])
+
+            dr_ok = run_cli(
+                RESTORE,
+                "--backup",
+                str(dir_path),
+                "--drill",
+                "--expect-sha256",
+                dir_sha,
+                "--json",
+            )
+            self.assertEqual(dr_ok.returncode, 0, dr_ok.stderr)
+            self.assertTrue(json.loads(dr_ok.stdout)["artifact_sha256_matched"])
+
+            # Malformed --expect-sha256 returns exit code 1
+            self.assertEqual(
+                run_cli(RESTORE, "--backup", str(zip_path), "--verify-only", "--expect-sha256", "not-hex").returncode,
+                1,
+            )
+
+            # 2. Simultaneous payload + MANIFEST.json tamper (D20!) IS caught by --expect-sha256!
+            new_soul = b"# Simultaneously Tampered Soul\n"
+            (dir_path / "files" / "SOUL.md").write_bytes(new_soul)
+            m = json.loads((dir_path / "MANIFEST.json").read_text(encoding="utf-8"))
+            for ent in m["files"]:
+                if ent["rel_path"] == "SOUL.md":
+                    ent["sha256"] = hashlib.sha256(new_soul).hexdigest()
+                    ent["size"] = len(new_soul)
+            (dir_path / "MANIFEST.json").write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+
+            # Without --expect-sha256: unsigned design boundary passes
+            self.assertEqual(run_cli(RESTORE, "--backup", str(dir_path), "--verify-only").returncode, 0)
+            # With --expect-sha256: CAUGHT immediately (exit code 2)!
+            v_tamper = run_cli(
+                RESTORE,
+                "--backup",
+                str(dir_path),
+                "--verify-only",
+                "--expect-sha256",
+                dir_sha,
+                "--json",
+            )
+            self.assertEqual(v_tamper.returncode, 2)
+            vt_data = json.loads(v_tamper.stdout)
+            self.assertFalse(vt_data["artifact_sha256_matched"])
+            self.assertTrue(any("Artifact SHA-256 mismatch" in e for e in vt_data["errors"]))
+
+            # Same simultaneous tamper on ZIP archive
+            tampered_zip = base / "simultaneous-tamper.zip"
+            with zipfile.ZipFile(zip_path, "r") as zin, zipfile.ZipFile(tampered_zip, "w") as zout:
+                for info in zin.infolist():
+                    if info.filename == "files/SOUL.md":
+                        zout.writestr(info, new_soul)
+                    elif info.filename == "MANIFEST.json":
+                        zm = json.loads(zin.read(info).decode("utf-8"))
+                        for ent in zm["files"]:
+                            if ent["rel_path"] == "SOUL.md":
+                                ent["sha256"] = hashlib.sha256(new_soul).hexdigest()
+                                ent["size"] = len(new_soul)
+                        zout.writestr(info, (json.dumps(zm, indent=2) + "\n").encode("utf-8"))
+                    else:
+                        zout.writestr(info, zin.read(info))
+            self.assertEqual(run_cli(RESTORE, "--backup", str(tampered_zip), "--verify-only").returncode, 0)
+            self.assertEqual(
+                run_cli(RESTORE, "--backup", str(tampered_zip), "--verify-only", "--expect-sha256", zip_sha).returncode,
+                2,
+            )
+
+            # 3. HANDOVER.md verifiable anchor check (rejects anchorless prose filler; accepts v1.11 8-section template + explicit '无')
+            anchorless_ho = base / "anchorless-handover.md"
+            anchorless_ho.write_text(
+                "## Identity & Avatar\nOperator Alex (Asia/Shanghai); avatar configured in Muse UI.\n\n"
+                "## Priority & Conflict Rule\nWhen older GOAL.md conflicts with MEMORY.md, treat MEMORY.md as authoritative.\n\n"
+                "## Cron Schedules\nmorning.cron runs daily at 08:00 Asia/Shanghai.\n\n"
+                "## Spaces Purpose\nhabit-tracker tracks daily check-ins in app.db.\n\n"
+                "## 待办权威源\n这个部分目前就是随便写一段凑字数的废话而已没有任何具体信息可以核对\n\n"
+                "## OAuth & Credentials\nReconnect Google Drive OAuth and restore env keys.\n",
+                encoding="utf-8",
+            )
+            ho_bad = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ws),
+                "--output",
+                str(out),
+                "--handover",
+                str(anchorless_ho),
+                "--require-handover",
+                "--json",
+            )
+            self.assertEqual(ho_bad.returncode, 4)
+            hb_data = json.loads(ho_bad.stdout)
+            self.assertIn("todo_snapshot", hb_data["handover_validation"]["missing_anchor_sections"])
+
+            full_v111_ho = base / "v111-handover.md"
+            full_v111_ho.write_text(
+                "# Muse Runtime Handover\n\n"
+                "## 1. Identity & Avatar\nOperator Alex (Asia/Shanghai); persona in `SOUL.md`.\n\n"
+                "## 2. 原物清单\n无（头像与语音仅配置在 Muse UI，无本地原物文件）。\n\n"
+                "## 3. Priority & Conflict Rule\nTreat `MEMORY.md` as authoritative over older `goals/` notes.\n\n"
+                "## 4. Cron Schedules\n`workspace/cron.d/morning.cron` runs daily at 08:00 Asia/Shanghai.\n\n"
+                "## 5. Spaces Purpose\n`habit-tracker` (`workspace/ts-spaces/habit-tracker/app.db`) tracks daily streaks.\n\n"
+                "## 6. 待办权威源\n权威源为 `goals/2026-q4.md`，快照时间 2026-12-12 08:00，预计 24h 后需重新核对。\n\n"
+                "## 7. OAuth & Credentials\nReconnect Google Drive & Notion OAuth; restore `OPENAI_API_KEY` from vault.\n\n"
+                "## 8. 现查清单\n迁移后现查 `:3000` 服务状态并验证 Google Drive OAuth 连接可用。\n",
+                encoding="utf-8",
+            )
+            ho_ok = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ws),
+                "--output",
+                str(out),
+                "--handover",
+                str(full_v111_ho),
+                "--require-handover",
+                "--json",
+            )
+            self.assertEqual(ho_ok.returncode, 0, ho_ok.stderr)
+            hv = json.loads(ho_ok.stdout)["handover_validation"]
+            self.assertTrue(hv["valid"])
+            self.assertEqual(hv["missing_anchor_sections"], [])
+            self.assertIn("original_assets", hv["v111_sections_present"])
+            self.assertIn("live_check_checklist", hv["v111_sections_present"])
 
 
 if __name__ == "__main__":

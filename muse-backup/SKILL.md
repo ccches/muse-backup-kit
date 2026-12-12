@@ -12,7 +12,7 @@ description: >-
 license: MIT
 metadata:
   author: ccches
-  version: "1.10.0"
+  version: "1.11.0"
   compatibility: "Meta Muse Secure VM (dual-layer /home/hatch + workspace/ & flat layouts), Python 3.8+ stdlib only"
 ---
 
@@ -91,15 +91,19 @@ Present the dry-run summary concisely and ask for approval before running `--exe
 
 ### Step 2.5: Generate Live Runtime Handover (`HANDOVER.md`, Strongly Recommended)
 
-To raise semantic recovery on a fresh Muse from ~75% to 85–90%, compile a concise temporary `/tmp/muse-handover.md` using your live Muse tools/context (with **zero raw secret values**) and pass `--handover /tmp/muse-handover.md` when executing backup:
+To lift semantic recovery without bloating `--profile core`, compile a concise temporary `/tmp/muse-handover.md` using your live Muse tools/context (with **zero raw secret values**) and pass `--handover /tmp/muse-handover.md` when executing backup:
 - **User & Assistant UI Metadata**: preferred name, timezone, assistant character/vibe/emoji, avatar & voice notes.
+- **Original Assets Inventory (`原物清单`, R16)**: exact path/location of original avatar image & voice files (plus export steps if exportable), or explicitly write `无` if UI-only with no files on disk.
 - **Conflict Precedence & Priorities**: state explicitly *"When older `GOAL.md` or notes conflict with `MEMORY.md`, treat `MEMORY.md` as authoritative"* and list active project priorities.
 - **Active Cron / `/loop` Table**: live schedule, full instruction summary, enabled status, delivery target.
-- **Spaces Purpose Map**: each Space slug → 1-line purpose and whether `app.db` stores live authoritative data.
-- **Active To-Do Snapshot**: current open tasks pulled from live task trackers / Space DB.
+- **Spaces Purpose Map**: each Space slug → 1-line purpose and whether `app.db` stores live authoritative data (note: `spaces_data` / `app.db` is strictly opt-in with an explicit privacy/consistency warning — never enabled in `--profile core`).
+- **Authoritative To-Do Source (`待办权威源`, R20)**: query live tasks right before backup, state **which source is authoritative** (e.g. Space DB path or `goals/*.md`), **snapshot timestamp (`YYYY-MM-DD HH:MM`)**, and **expiry/staleness window** so the restoring agent knows what is current.
 - **OAuth & Credential Rebuild Checklist (Names Only)**: connected OAuth integrations and required login/env var names to re-enter after migration (never secret values).
+- **Post-Cutover Live-Check Checklist (`现查清单`, R17 / R19)**: live server ports/processes and OAuth grants are intentionally NEVER packed into the backup; list exact commands/UI screens to verify live after cutover (R17 & R19 are expected to remain `0.5` by design).
 
-`backup_muse.py` automatically validates `HANDOVER.md` substantively: each Markdown heading can satisfy **at most one** of the 6 required sections (preventing a single keyword-stuffed heading from passing), and each section requires >=20 substantive characters of real body text. With `--handover` alone, empty/unfilled stubs abort (exit code 4) while incomplete handovers emit a warning; with `--require-handover`, **any** missing, thin, or invalid handover aborts (exit code 4). It also secret-scans `HANDOVER.md`, embeds it at the snapshot root, records its SHA-256 in `MANIFEST.json`, and `restore_muse.py` restores it to `<target>/HANDOVER.md` (unless `--no-restore-handover`).
+`backup_muse.py` validates `HANDOVER.md` structurally: each Markdown heading satisfies **at most one** required section, and every section requires `>=20` substantive characters AND **at least one verifiable anchor** (file/dir path, filename, date/time, port/version, slug/service name) or an explicit `无` / `None` declaration (preventing meaningless prose filler without brittle semantic guessing). With `--handover` alone, stubs abort (exit code 4) while incomplete/anchorless sections warn; with `--require-handover`, **any** missing, thin, anchorless, or invalid handover aborts (exit code 4). `restore_muse.py` restores `HANDOVER.md` to `<target>/HANDOVER.md` (unless `--no-restore-handover`).
+
+> **Expected R20 Semantic Ceiling (`core` vs `opt-in`):** `--profile core` + `HANDOVER.md` targets ~**17.5 / 20** (87.5%). Adding explicit opt-ins (`--include spaces_code,spaces_data,avatars`) raises R16/R18 toward ~**18.5–19.0 / 20**, while R17 (live servers) and R19 (OAuth grants) remain **0.5 by design**.
 
 ### Handling Verified False Positives in `strict` Mode
 
@@ -140,8 +144,8 @@ python3 scripts/backup_muse.py \
 **NEVER report a backup as complete until BOTH verification and an empty-directory restore drill pass:**
 
 ```bash
-# 1. Verify SHA-256 manifest & STATE_INVENTORY.json
-python3 scripts/restore_muse.py --backup "<artifact-path>" --verify-only
+# 1. Verify SHA-256 manifest, STATE_INVENTORY.json, RESTORE_NOTE.md & optional out-of-band artifact SHA-256
+python3 scripts/restore_muse.py --backup "<artifact-path>" --verify-only --expect-sha256 "<printed-artifact-sha256>"
 
 # 2. Mandatory empty-directory restore drill (real extract in isolated temp dir + post-write SHA-256 check + auto-cleanup)
 python3 scripts/restore_muse.py --backup "<artifact-path>" --drill
@@ -150,8 +154,8 @@ python3 scripts/restore_muse.py --backup "<artifact-path>" --drill
 ### Step 5: Report Final Result
 
 Deliver a concise completion summary:
-- Backup file path (`.zip` / `.tar.gz` / `dir`) and snapshot ID
-- Active profile & opt-in zones included vs skipped
+- Backup file path (`.zip` / `.tar.gz` / `dir`), snapshot ID, and the **standalone artifact SHA-256** (remind the user to save this SHA-256 outside the backup — e.g. in a password manager or another device — so `--expect-sha256` catches simultaneous payload+`MANIFEST.json` tampering without key management)
+- Active profile & opt-in zones included vs skipped (and highlight any `spaces_data` / `app.db` warning if opted in)
 - SHA-256 verification status **AND** empty-directory `--drill` restore result (`N` files extracted & verified cleanly)
 - Security summary (excluded credential count; inline redaction file + rule names only — never raw values)
 - Brief pointer to `STATE_INVENTORY.json` & [references/runtime-handover.md](./references/runtime-handover.md) for out-of-band items (UI avatar/voice, OAuth Connectors, Space `app.db`, cron/server cutover)
@@ -186,5 +190,5 @@ Read [references/restore-guide.md](./references/restore-guide.md) and [reference
 - **Empty backup & oversized file warnings**: `backup_muse.py` refuses 0-file backups by default (exit code 3), warns on 0 core files, and explicitly names every oversized skipped file in JSON & CLI summaries.
 - **Mandatory restore drill**: Always run `--drill` after creating a backup so corruption or packaging bugs are caught immediately.
 - **No silent overwrites**: Same-second `.zip`/`.tar.gz` archives get automatic `-01`/`-02` suffixes; `--format dir` refuses existing non-empty directories unless `--overwrite-dir` + existing `MANIFEST.json` (preserving `.git/`).
-- **Threat model & metadata limits**: Unsigned SHA-256 hashes defend against accidental corruption and payload-only tampering, NOT simultaneous modification of both files and `MANIFEST.json` (encrypt/sign externally before untrusted storage). Empty directories, POSIX executable bits, and `mtime` are not restored automatically.
+- **Threat model & metadata limits**: Unsigned SHA-256 hashes defend against accidental corruption and payload-only tampering. To also defeat simultaneous modification of both files and `MANIFEST.json` with zero key management, save the printed outer artifact SHA-256 outside the backup and verify with `--expect-sha256 <saved-hash>` (and encrypt externally with a strong passphrase before cloud storage). Empty directories, POSIX executable bits, and `mtime` are not restored automatically.
 - **Treat backups as private**: Even with text + binary + filename secret scanning (`aws_secret_access_key` & compound cloud/DB secret labels, JSON key quoting, `Bearer`, JWT, URL creds, Cookie/Session, bare `token:`, short passwords, Chinese `密码/密钥/令牌`, binary tokens) and strict archive verification (`MANIFEST.json` covers payload + `STATE_INVENTORY.json` + `RESTORE_NOTE.md` + `tools/restore_muse.py` + `HANDOVER.md`, rejecting any unregistered, traversal, absolute, or symlink entries), memory prose can still contain personal identifiers or hostnames. Never push to a public GitHub repo.
