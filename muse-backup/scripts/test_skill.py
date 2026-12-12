@@ -1922,6 +1922,118 @@ class MuseBackupKitV13Tests(unittest.TestCase):
             self.assertEqual(ho_bad.returncode, 4)
             self.assertIn("priority_conflict", json.loads(ho_bad.stdout)["handover_validation"]["missing_anchor_sections"])
 
+    def test_v113_user_docs_included_and_runtime_misc_tightened(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "hatch-v113"
+            out = base / "out"
+            files = {
+                # Core anchors + real user-authored docs in workspace/user/ & user/
+                "SOUL.md": "# Soul\nClean.\n",
+                "MEMORY.md": "# Memory\nClean.\n",
+                "workspace/user/mini-orchestrator-plan.md": "# Plan\nOrchestrator design.\n",
+                "workspace/user/service-expiry.md": "# Expiry\nRenewals list.\n",
+                "workspace/user/tools-watchlist.md": "# Watchlist\nTools to track.\n",
+                "user/handbook.md": "# Handbook\nPersonal handbook.\n",
+                # Non-doc blobs / cache under user/ -> MUST stay opt-in user_data
+                "workspace/user/app_state.json": '{"k": 1}\n',
+                "workspace/user/cache/scratch.md": "# Cached\n",
+                # Genuine core config, hook, active cron, Layer-2 curated memory & custom skill
+                "workspace/config/settings.json": '{"theme": "dark"}\n',
+                "workspace/hooks/pre-backup.sh": "#!/bin/sh\necho ok\n",
+                "workspace/cron.d/active.cron": "0 8 * * * echo ok\n",
+                "workspace/memory/2026-12-12.md": "## Log\nCurated note.\n",
+                "workspace/custom-skills/my-skill/SKILL.md": "# Mine\n",
+                "workspace/custom-skills/douyin-helper/SKILL.md": "# Third-party installed\n",
+                # Runtime misc / clutter that MUST be tightened OUT of core
+                ".xkit_state.json": '{"state": 1}\n',
+                "workspace/.tool_state.json": '{"state": 2}\n',
+                "workspace/config/last_run.json": '{"ts": 123}\n',
+                "workspace/config/runtime/cursor.json": '{"cursor": 9}\n',
+                "workspace/hooks/hook_state.json": '{"ok": true}\n',
+                "workspace/hooks/.hook.lock": "locked\n",
+                "workspace/cron.d/archive/old.cron": "0 9 * * * echo old\n",
+                "workspace/cron.d/legacy.cron.disabled": "0 10 * * * echo off\n",
+                "memory/shopping/cart.md": "# Shopping\nMilk.\n",
+                "workspace/memory/telemetry.jsonl": '{"ev": 1}\n',
+                "workspace/memory/runtime_cache.json": '{"c": 1}\n',
+                "workspace/research_notes/paper.md": "# Paper\n",
+            }
+            for rel, content in files.items():
+                p = ws / Path(rel)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            # 1. Discover default --profile core (with --exclude for installed third-party skill)
+            res = run_cli(
+                DISCOVER,
+                "--workspace",
+                str(ws),
+                "--exclude",
+                "workspace/custom-skills/douyin*",
+                "--json",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            inv = json.loads(res.stdout)
+            included = {p for cat in inv["categories"].values() for p in cat["files"]}
+
+            # User-authored markdown docs under workspace/user/ & user/ MUST be in core user_files!
+            for must_include in (
+                "workspace/user/mini-orchestrator-plan.md",
+                "workspace/user/service-expiry.md",
+                "workspace/user/tools-watchlist.md",
+                "user/handbook.md",
+                "workspace/config/settings.json",
+                "workspace/hooks/pre-backup.sh",
+                "workspace/cron.d/active.cron",
+                "workspace/memory/2026-12-12.md",
+                "workspace/custom-skills/my-skill/SKILL.md",
+            ):
+                self.assertIn(must_include, included, f"Expected in core: {must_include}")
+
+            # Runtime misc, archived crons, shopping/machine memory, research_notes & --exclude skill MUST be out of core!
+            for must_exclude in (
+                "workspace/user/app_state.json",
+                "workspace/user/cache/scratch.md",
+                ".xkit_state.json",
+                "workspace/.tool_state.json",
+                "workspace/config/last_run.json",
+                "workspace/config/runtime/cursor.json",
+                "workspace/hooks/hook_state.json",
+                "workspace/hooks/.hook.lock",
+                "workspace/cron.d/archive/old.cron",
+                "workspace/cron.d/legacy.cron.disabled",
+                "memory/shopping/cart.md",
+                "workspace/memory/telemetry.jsonl",
+                "workspace/memory/runtime_cache.json",
+                "workspace/research_notes/paper.md",
+                "workspace/custom-skills/douyin-helper/SKILL.md",
+            ):
+                self.assertNotIn(must_exclude, included, f"Should be excluded from core: {must_exclude}")
+
+            self.assertIn("research", inv["skipped_opt_in_zones"])
+            self.assertIn("user_data", inv["skipped_opt_in_zones"])
+            self.assertIn("derived_memory", inv["skipped_opt_in_zones"])
+
+            # 2. End-to-end backup with --exclude confirms same clean core zip + auto-drill pass
+            bak = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ws),
+                "--output",
+                str(out),
+                "--exclude",
+                "workspace/custom-skills/douyin*",
+                "--secret-mode",
+                "strict",
+                "--execute",
+                "--json",
+            )
+            self.assertEqual(bak.returncode, 0, bak.stderr)
+            b_data = json.loads(bak.stdout)
+            self.assertTrue(b_data["auto_drill"]["passed"])
+            self.assertEqual(b_data["summary"]["total_files"], 11)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -84,6 +84,16 @@ DERIVED_MEMORY_DIR_NAMES = {
     "auto-memory",
     "auto_memory",
     ".memory-index",
+    # Ephemeral / runtime memory folders excluded from core (opt-in via derived_memory)
+    "shopping",
+    "runtime",
+    "state",
+    "logs",
+    "log",
+    "scratch",
+    "ephemeral",
+    "snapshots",
+    "telemetry",
 }
 DERIVED_MEMORY_FILE_GLOBS = (
     "*derived*",
@@ -109,11 +119,60 @@ AUTOMATION_DIRS = {
 }
 SPACES_DIRS = {"ts-spaces", "spaces", "muse-spaces"}
 USER_DATA_DIRS = {"user"}
+USER_DOC_EXTENSIONS = {".md", ".markdown", ".rst", ".org"}
+CURATED_MEMORY_EXTENSIONS = {".md", ".markdown", ".txt", ".org", ".rst"}
 MEDIA_DIRS = {"imagine_media", "media", "uploads"}
 AVATAR_DIRS = {"avatars"}
-RESEARCH_DIRS = {"research"}
+RESEARCH_DIRS = {"research", "research_notes", "research-notes"}
 CONFIG_DIRS = {"config", "configs"}
 CONFIG_EXTENSIONS = {".json", ".yaml", ".yml", ".toml", ".ini", ".cfg"}
+
+# Subdirectories inside core areas (automations/configs/skills/user) holding archived or runtime-only state
+ARCHIVE_OR_RUNTIME_SUBDIRS = {
+    "archive",
+    "archived",
+    "disabled",
+    "old",
+    "deprecated",
+    "legacy",
+    "state",
+    "runtime",
+    "logs",
+    "log",
+    "cache",
+    "caches",
+    "tmp",
+    "temp",
+}
+
+# Ephemeral runtime state / lock / log / disabled-archive filenames excluded from core
+RUNTIME_STATE_FILE_GLOBS = (
+    ".*_state.json",
+    ".*-state.json",
+    ".state.json",
+    "*_state.json",
+    "*-state.json",
+    "state.json",
+    ".*_cache.json",
+    ".*-cache.json",
+    "last_run*",
+    "lastrun*",
+    "*.state",
+    "*.pid",
+    "*.lock",
+    "*.log",
+    "*.tmp",
+    "*.bak",
+    "*.orig",
+)
+
+ARCHIVED_AUTOMATION_SUFFIXES = (
+    ".disabled",
+    ".bak",
+    ".old",
+    ".archived",
+    ".off",
+)
 
 # Known Layer-2 wrapper directory name in Meta Muse VMs (/home/hatch/workspace)
 LAYER2_DIR_NAMES = {"workspace"}
@@ -556,9 +615,19 @@ def _is_db_file(name: str, rel_posix: str) -> bool:
     return _matches_any(name, rel_posix, DB_FILE_GLOBS)
 
 
-def _classify_logical_parts(parts_l: Sequence[str], rel_posix: str) -> str:
+def _is_runtime_misc_file(filename_l: str, rel_posix: str) -> bool:
+    """Detect ephemeral runtime state/lock/log/cache files that should not bloat core."""
+    return _matches_any(filename_l, rel_posix, RUNTIME_STATE_FILE_GLOBS)
+
+
+def _classify_logical_parts(
+    parts_l: Sequence[str],
+    rel_posix: str,
+    from_layer2: bool = False,
+) -> str:
     """Classify normalized path segments (after optional leading 'workspace/' unwrap)."""
     filename_l = parts_l[-1]
+    ext_l = Path(filename_l).suffix.lower()
 
     # Top-level canonical markdown files (at Layer 1 root or Layer 2 workspace/ root)
     if len(parts_l) == 1:
@@ -571,13 +640,20 @@ def _classify_logical_parts(parts_l: Sequence[str], rel_posix: str) -> str:
     if parts_l[0] in DERIVED_MEMORY_DIR_NAMES:
         return "derived_memory"
 
-    # Memory directories: separate curated markdown from derived indexes/caches/DBs
+    # Memory directories: separate curated markdown from derived indexes/caches/DBs/runtime noise
     if parts_l[0] in MEMORY_DIRS:
         if any(seg in DERIVED_MEMORY_DIR_NAMES for seg in parts_l[1:-1]):
             return "derived_memory"
-        if _is_db_file(filename_l, rel_posix) or _matches_any(
-            filename_l, rel_posix, DERIVED_MEMORY_FILE_GLOBS
+        if (
+            _is_db_file(filename_l, rel_posix)
+            or _is_runtime_misc_file(filename_l, rel_posix)
+            or filename_l.startswith(".")
+            or _matches_any(filename_l, rel_posix, DERIVED_MEMORY_FILE_GLOBS)
         ):
+            return "derived_memory"
+        # In Layer-2 workspace/memory/, keep curated markdown/text docs in core memory,
+        # and route machine-generated JSON/JSONL/binary runtime artifacts to opt-in derived_memory.
+        if from_layer2 and ext_l not in CURATED_MEMORY_EXTENSIONS:
             return "derived_memory"
         return "memory"
 
@@ -591,6 +667,10 @@ def _classify_logical_parts(parts_l: Sequence[str], rel_posix: str) -> str:
 
     # Skills directories (custom-skills/, skills/, .agents/skills/, etc.)
     if parts_l[0] in SKILL_TOP_DIRS:
+        if any(seg in ARCHIVE_OR_RUNTIME_SUBDIRS for seg in parts_l[1:-1]) or _is_runtime_misc_file(
+            filename_l, rel_posix
+        ):
+            return "workspace_files"
         return "skills"
     if len(parts_l) >= 2 and parts_l[0] in ALLOWED_AGENT_HIDDEN_DIRS:
         if parts_l[1] in SKILL_TOP_DIRS:
@@ -602,10 +682,20 @@ def _classify_logical_parts(parts_l: Sequence[str], rel_posix: str) -> str:
 
     # Custom Connectors (custom-connectors/, connectors/)
     if parts_l[0] in CONNECTOR_TOP_DIRS:
+        if _is_runtime_misc_file(filename_l, rel_posix):
+            return "workspace_files"
         return "connectors"
 
-    # Automations & scheduled tasks (cron.d/, routines/, automations/, etc.)
+    # Automations & scheduled tasks (cron.d/, routines/, automations/, hooks/, etc.)
+    # Tighten: exclude archived/disabled cron definitions and runtime state/log/hidden files from core
     if parts_l[0] in AUTOMATION_DIRS:
+        if (
+            any(seg in ARCHIVE_OR_RUNTIME_SUBDIRS for seg in parts_l[1:-1])
+            or filename_l.startswith(".")
+            or any(filename_l.endswith(suf) for suf in ARCHIVED_AUTOMATION_SUFFIXES)
+            or _is_runtime_misc_file(filename_l, rel_posix)
+        ):
+            return "workspace_files"
         return "automations"
 
     # Meta Muse Spaces (ts-spaces/, spaces/, muse-spaces/)
@@ -617,9 +707,23 @@ def _classify_logical_parts(parts_l: Sequence[str], rel_posix: str) -> str:
             return "spaces_data"
         return "spaces_code"
 
-    # Dedicated selectable opt-in zones (previously lumped into workspace_files)
+    # User directory (user/, workspace/user/):
+    # Include user-authored markdown documents (e.g. mini-orchestrator-plan.md, service-expiry.md,
+    # tools-watchlist.md) in core `user_files`; keep non-doc data/state/cache blobs in opt-in `user_data`.
     if parts_l[0] in USER_DATA_DIRS:
+        in_runtime_sub = any(
+            seg in (ARCHIVE_OR_RUNTIME_SUBDIRS | {"data", "db", "media", "uploads", "downloads"})
+            for seg in parts_l[1:-1]
+        )
+        if (
+            not in_runtime_sub
+            and not filename_l.startswith(".")
+            and ext_l in USER_DOC_EXTENSIONS
+            and not _is_runtime_misc_file(filename_l, rel_posix)
+        ):
+            return "user_files"
         return "user_data"
+
     if parts_l[0] in MEDIA_DIRS:
         return "media"
     if parts_l[0] in AVATAR_DIRS:
@@ -631,10 +735,19 @@ def _classify_logical_parts(parts_l: Sequence[str], rel_posix: str) -> str:
     if _is_db_file(filename_l, rel_posix):
         return "workspace_files"
 
-    # Configs
-    if parts_l[0] in CONFIG_DIRS or (
-        len(parts_l) == 1 and Path(filename_l).suffix in CONFIG_EXTENSIONS
-    ):
+    # Configs: exclude hidden runtime state dotfiles (e.g. .xkit_state.json) and runtime small files
+    if parts_l[0] in CONFIG_DIRS:
+        if (
+            any(seg in ARCHIVE_OR_RUNTIME_SUBDIRS for seg in parts_l[1:-1])
+            or filename_l.startswith(".")
+            or _is_runtime_misc_file(filename_l, rel_posix)
+        ):
+            return "workspace_files"
+        return "configs"
+
+    if len(parts_l) == 1 and ext_l in CONFIG_EXTENSIONS:
+        if filename_l.startswith(".") or _is_runtime_misc_file(filename_l, rel_posix):
+            return "workspace_files"
         return "configs"
 
     return "workspace_files"
@@ -648,9 +761,9 @@ def classify_file(rel_posix: str) -> str:
 
     # Dual-layer support: unwrap leading 'workspace/' when classifying, while preserving original rel_posix
     if parts_l[0] in LAYER2_DIR_NAMES and len(parts_l) >= 2:
-        return _classify_logical_parts(parts_l[1:], rel_posix)
+        return _classify_logical_parts(parts_l[1:], rel_posix, from_layer2=True)
 
-    return _classify_logical_parts(parts_l, rel_posix)
+    return _classify_logical_parts(parts_l, rel_posix, from_layer2=False)
 
 
 def resolve_categories(
@@ -949,7 +1062,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--include",
-        help="Comma-separated opt-in zones to add (derived_memory,spaces_code,spaces_data,workspace_files).",
+        help="Comma-separated opt-in zones to add (derived_memory,spaces_code,spaces_data,user_data,media,avatars,research,workspace_files).",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        help="Additional relative path/glob to exclude (repeatable or comma-separated, e.g. 'workspace/custom-skills/douyin*').",
     )
     parser.add_argument(
         "--categories",
@@ -975,10 +1094,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
+    cli_excludes: List[str] = []
+    for entry in args.exclude:
+        cli_excludes.extend(p.strip() for p in entry.split(",") if p.strip())
+
     included, excluded = scan_workspace(
         workspace=workspace,
         max_file_mb=args.max_file_mb,
         include_categories=selected,
+        extra_exclude_globs=cli_excludes,
     )
     summary = summarize_inventory(
         workspace,

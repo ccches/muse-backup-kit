@@ -61,7 +61,7 @@ from secret_scanner import (  # noqa: E402
     scan_path_secrets,
 )
 
-SCHEMA_VERSION = "1.12.1"
+SCHEMA_VERSION = "1.13.0"
 REPO_URL = "https://github.com/ccches/muse-backup-kit"
 
 CRON_ARCHIVE_PATH_HINTS = (
@@ -1149,6 +1149,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "(derived_memory,spaces_code,spaces_data,user_data,media,avatars,research,workspace_files)."
         ),
     )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        help="Additional relative path/glob to exclude (repeatable or comma-separated, e.g. 'workspace/custom-skills/douyin*').",
+    )
     parser.add_argument("--categories", help="Explicit comma-separated category override.")
     parser.add_argument(
         "--format",
@@ -1312,6 +1318,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     max_file_mb = args.max_file_mb if args.max_file_mb is not None else float(cfg.get("max_file_mb", 25.0))
     extra_includes = [str(x) for x in cfg.get("extra_include_globs", [])]
     extra_excludes = [str(x) for x in cfg.get("extra_exclude_globs", [])]
+    for entry in args.exclude:
+        extra_excludes.extend(p.strip() for p in entry.split(",") if p.strip())
 
     execute = bool(args.execute) and not bool(args.dry_run)
     probe_runtime = bool(args.probe_runtime) and not bool(args.skip_runtime_probes)

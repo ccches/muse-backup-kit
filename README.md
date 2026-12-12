@@ -1,11 +1,11 @@
 # Muse Backup Kit (`muse-backup-kit`)
 
-一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **Core-First 核心状态安全备份、校验与恢复工具包**（`v1.12.1`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
+一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **Core-First 核心状态安全备份、校验与恢复工具包**（`v1.13.0`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
 
 > **重要范围说明（默认是 `core` 核心包，不是“全量/full backup”）**
 > 本工具默认采用 **`--profile core`（核心包）**，**绝不盲目全盘打包**：
-> * **默认包含（`--profile core`）**：`SOUL.md`、`IDENTITY.md`、`USER.md`、`PROACTIVE_PREFERENCES.md`、`MEMORY.md`、人工/整理记忆（`memory/`）、`goals/`、`your_files/`、`custom-skills/`、`custom-connectors/`、`cron.d/`、非敏感配置。
-> * **默认不包含（均需显式 `--include` 按需加收）**：Spaces 源码（`spaces_code`）、Space 数据库 `app.db`（`spaces_data`，默认永不开启）、派生记忆库 `memory/bank/` 与 `memory/derived/`（`derived_memory`）、`user/`（`user_data`）、`imagine_media/`/`media/`/`uploads/`（`media`）、`avatars/`（`avatars`）、`research/`（`research`）以及其他普通工作区文件（`workspace_files`）。
+> * **默认包含（`--profile core`）**：`SOUL.md`、`IDENTITY.md`、`USER.md`、`PROACTIVE_PREFERENCES.md`、`MEMORY.md`、人工/整理记忆（`memory/` 与 `workspace/memory/` 中的 `.md` 文档）、`goals/`、`your_files/`、**`workspace/user/` 与 `user/` 下的自写 Markdown 文档**（如 `mini-orchestrator-plan.md`、`service-expiry.md`、`tools-watchlist.md`）、`custom-skills/`（可用 `--exclude <glob>` 排除指定第三方已安装 skill）、`custom-connectors/`、现行 `cron.d/`、非敏感人工配置。
+> * **默认不包含（运行时杂项已收紧，均需显式 `--include` 按需加收）**：Spaces 源码（`spaces_code`）、Space 数据库 `app.db`（`spaces_data`，默认永不开启）、派生/临时记忆（`memory/bank/`、`memory/derived/`、`memory/shopping/`、`workspace/memory/*.json` 机器日志）、`user/` 下非文档状态数据（`user_data`）、`imagine_media/`/`media/`/`uploads/`（`media`）、`avatars/`（`avatars`）、`research/` 与 `research_notes/`（`research`）、以及运行时小文件/隐藏状态文件（`.xkit_state.json`、`config/` 与 `hooks/` 下的 `*_state.json`/`*.pid`/`*.lock`/`*.log`、归档/停用的 `cron.d/archive/` 与 `*.disabled`）。
 > * **永远硬排除**：`.env`、`api-key*`、`*.pem`、`*.key`、`id_rsa*`、`*credential*`、`token*` 等凭据文件（清单中连凭据路径也不泄露）。
 
 ---
