@@ -12,7 +12,7 @@ description: >-
 license: MIT
 metadata:
   author: ccches
-  version: "1.11.0"
+  version: "1.12.0"
   compatibility: "Meta Muse Secure VM (dual-layer /home/hatch + workspace/ & flat layouts), Python 3.8+ stdlib only"
 ---
 
@@ -139,15 +139,15 @@ python3 scripts/backup_muse.py \
   --execute
 ```
 
-### Step 4: Mandatory Verification & Empty-Directory Restore Drill
+### Step 4: Automatic Post-Backup Drill & Independent Verification
 
-**NEVER report a backup as complete until BOTH verification and an empty-directory restore drill pass:**
+`backup_muse.py --execute` now runs an **automatic empty-directory restore drill (`auto-drill`) by default** against every created artifact (including out-of-band artifact SHA-256 verification and post-write per-file SHA-256 checks). If auto-drill fails, backup aborts with **exit code 6** and never reports false success. You can also run independent verification/drill explicitly at any time:
 
 ```bash
 # 1. Verify SHA-256 manifest, STATE_INVENTORY.json, RESTORE_NOTE.md & optional out-of-band artifact SHA-256
 python3 scripts/restore_muse.py --backup "<artifact-path>" --verify-only --expect-sha256 "<printed-artifact-sha256>"
 
-# 2. Mandatory empty-directory restore drill (real extract in isolated temp dir + post-write SHA-256 check + auto-cleanup)
+# 2. Standalone empty-directory restore drill (real extract in isolated temp dir + post-write SHA-256 check + auto-cleanup)
 python3 scripts/restore_muse.py --backup "<artifact-path>" --drill
 ```
 
@@ -187,8 +187,8 @@ Read [references/restore-guide.md](./references/restore-guide.md) and [reference
 ## Safety Guardrails
 
 - **Approval gate on both backup and restore**: Both `backup_muse.py` and `restore_muse.py` default to dry-run. Never pass `--execute` before user review.
-- **Empty backup & oversized file warnings**: `backup_muse.py` refuses 0-file backups by default (exit code 3), warns on 0 core files, and explicitly names every oversized skipped file in JSON & CLI summaries.
-- **Mandatory restore drill**: Always run `--drill` after creating a backup so corruption or packaging bugs are caught immediately.
-- **No silent overwrites**: Same-second `.zip`/`.tar.gz` archives get automatic `-01`/`-02` suffixes; `--format dir` refuses existing non-empty directories unless `--overwrite-dir` + existing `MANIFEST.json` (preserving `.git/`).
+- **Empty backup, oversized & collision guards**: `backup_muse.py` refuses 0-file backups by default (exit code 3), warns on 0 core files, explicitly warns on every oversized skipped file (`--fail-on-oversized` turns this into exit code 7 rejection), and warns whenever same-second `.zip`/`.tar.gz` archives are renamed to `-01`/`-02` (`--no-rename-on-collision` turns this into rejection).
+- **Automatic restore drill**: `backup_muse.py --execute` automatically drills every created artifact into an isolated temporary empty directory by default (exit code 6 on failure; pass `--no-drill` only if explicitly skipping).
+- **No silent dir overwrites**: `--format dir` refuses existing non-empty directories unless `--overwrite-dir` + existing `MANIFEST.json` (preserving `.git/`).
 - **Threat model & metadata limits**: Unsigned SHA-256 hashes defend against accidental corruption and payload-only tampering. To also defeat simultaneous modification of both files and `MANIFEST.json` with zero key management, save the printed outer artifact SHA-256 outside the backup and verify with `--expect-sha256 <saved-hash>` (and encrypt externally with a strong passphrase before cloud storage). Empty directories, POSIX executable bits, and `mtime` are not restored automatically.
 - **Treat backups as private**: Even with text + binary + filename secret scanning (`aws_secret_access_key` & compound cloud/DB secret labels, JSON key quoting, `Bearer`, JWT, URL creds, Cookie/Session, bare `token:`, short passwords, Chinese `密码/密钥/令牌`, binary tokens) and strict archive verification (`MANIFEST.json` covers payload + `STATE_INVENTORY.json` + `RESTORE_NOTE.md` + `tools/restore_muse.py` + `HANDOVER.md`, rejecting any unregistered, traversal, absolute, or symlink entries), memory prose can still contain personal identifiers or hostnames. Never push to a public GitHub repo.

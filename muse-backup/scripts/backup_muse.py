@@ -46,7 +46,7 @@ from discover_muse import (  # noqa: E402
     scan_workspace,
 )
 from inventory_runtime import UUID_RE, build_state_inventory  # noqa: E402
-from restore_muse import compute_artifact_sha256  # noqa: E402
+from restore_muse import compute_artifact_sha256, drill_restore  # noqa: E402
 from secret_scanner import (  # noqa: E402
     BINARY_SECRET_PATTERNS,
     INLINE_EXEMPT_MARKER,
@@ -61,7 +61,7 @@ from secret_scanner import (  # noqa: E402
     scan_path_secrets,
 )
 
-SCHEMA_VERSION = "1.11.0"
+SCHEMA_VERSION = "1.12.0"
 REPO_URL = "https://github.com/ccches/muse-backup-kit"
 
 CRON_ARCHIVE_PATH_HINTS = (
@@ -77,6 +77,57 @@ CRON_ARCHIVE_PATH_HINTS = (
 CRON_CONTEXT_RE = re.compile(
     r"(?i)(?:\bcron\b|/loop\b|\bschedule[sd]?\b|\bjob[_-]?id\b|\bcron[_-]?id\b|\btask[_-]?id\b|\broutine[s]?\b|\barchived?\b|定时|计划任务|归档)"
 )
+
+# Heuristic 5-field bare crontab detector (with strict range validation + required wildcard
+# + non-empty command after field 5 to avoid false positives on plain numbers or markdown dividers)
+_CRON_MIN_F = r"(?:\*(?:/[1-5]?\d)?|[0-5]?\d(?:-[0-5]?\d)?(?:/[1-5]?\d)?(?:,(?:\*(?:/[1-5]?\d)?|[0-5]?\d(?:-[0-5]?\d)?(?:/[1-5]?\d)?))*)"
+_CRON_HR_F = r"(?:\*(?:/(?:[01]?\d|2[0-3]))?|(?:[01]?\d|2[0-3])(?:-(?:[01]?\d|2[0-3]))?(?:/(?:[01]?\d|2[0-3]))?(?:,(?:\*(?:/(?:[01]?\d|2[0-3]))?|(?:[01]?\d|2[0-3])(?:-(?:[01]?\d|2[0-3]))?(?:/(?:[01]?\d|2[0-3]))?))*)"
+_CRON_DOM_F = r"(?:\*(?:/[1-3]?\d)?|(?:[1-9]|[12]\d|3[01])(?:-(?:[1-9]|[12]\d|3[01]))?(?:/[1-3]?\d)?(?:,(?:\*(?:/[1-3]?\d)?|(?:[1-9]|[12]\d|3[01])(?:-(?:[1-9]|[12]\d|3[01]))?(?:/[1-3]?\d)?))*)"
+_CRON_MON_ITEM = r"(?:\*(?:/1?\d)?|(?:[1-9]|1[0-2]|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)(?:-(?:[1-9]|1[0-2]|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))?(?:/1?\d)?)"
+_CRON_MON_F = rf"(?:{_CRON_MON_ITEM}(?:,{_CRON_MON_ITEM})*)"
+_CRON_DOW_ITEM = r"(?:\*(?:/[1-7])?|(?:[0-7]|sun|mon|tue|wed|thu|fri|sat)(?:-(?:[0-7]|sun|mon|tue|wed|thu|fri|sat))?(?:/[1-7])?)"
+_CRON_DOW_F = rf"(?:{_CRON_DOW_ITEM}(?:,{_CRON_DOW_ITEM})*)"
+
+_BARE_CRON_5FIELD_RE = re.compile(
+    rf"""(?i)^[\s\-*`"'|]*({_CRON_MIN_F})\s+({_CRON_HR_F})\s+({_CRON_DOM_F})\s+({_CRON_MON_F})\s+({_CRON_DOW_F})\s+([^\s*#|`"'=][^\r\n]*)$"""
+)
+_BARE_CRON_MACRO_RE = re.compile(
+    r"""(?i)^[\s\-*`"'|]*@(?:reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)\s+([^\s#|`"'][^\r\n]*)$"""
+)
+
+
+def is_bare_crontab_line(line: str) -> bool:
+    """Return True if line looks like a bare 5-field crontab (or @macro) entry with a real command."""
+    s = line.strip()
+    if not s:
+        return False
+    if _BARE_CRON_MACRO_RE.match(s):
+        return True
+    m = _BARE_CRON_5FIELD_RE.match(s)
+    if not m:
+        return False
+    fields = m.groups()[:5]
+    # Require at least one wildcard `*` across the 5 fields so plain numeric lists (`1 2 3 4 5 text`) never match
+    if not any("*" in f for f in fields):
+        return False
+    # Reject markdown horizontal rules / decorative lines where all 5 fields are bare `*` and tail is only `*`/punctuation
+    cmd = m.group(6).strip()
+    if not any(ch.isalnum() for ch in cmd):
+        return False
+    return True
+
+
+def extract_bare_crontab_uuids(text: str) -> List[str]:
+    """Find UUIDs on the same line or +/-1 adjacent line of any bare crontab expression."""
+    lines = text.splitlines()
+    cron_idxs = {i for i, ln in enumerate(lines) if is_bare_crontab_line(ln)}
+    if not cron_idxs:
+        return []
+    hits: List[str] = []
+    for i, ln in enumerate(lines):
+        if i in cron_idxs or (i - 1) in cron_idxs or (i + 1) in cron_idxs:
+            hits.extend(UUID_RE.findall(ln))
+    return hits
 
 HANDOVER_REQUIRED_SECTIONS: List[Tuple[str, re.Pattern[str]]] = [
     ("identity_ui", re.compile(r"(?i)(identity|avatar|voice|persona|用户身份|助手身份|头像|语音)")),
@@ -235,15 +286,25 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _unique_artifact_path(output_dir: Path, stem: str, suffix: str) -> Path:
-    """Return a non-colliding path (appends -01, -02, ... if same-second archive exists)."""
+def _unique_artifact_path(
+    output_dir: Path,
+    stem: str,
+    suffix: str,
+    allow_rename: bool = True,
+) -> Tuple[Path, bool]:
+    """Return (path, collision_renamed). Appends -01, -02, ... if same-second archive exists."""
     cand = output_dir / f"{stem}{suffix}"
     if not cand.exists():
-        return cand
+        return cand, False
+    if not allow_rename:
+        raise FileExistsError(
+            f"Refusing to overwrite or rename existing same-second archive: {cand} "
+            "(--no-rename-on-collision was set)."
+        )
     for idx in range(1, 1000):
         cand = output_dir / f"{stem}-{idx:02d}{suffix}"
         if not cand.exists():
-            return cand
+            return cand, True
     raise FileExistsError(f"Could not find unique filename for {stem}{suffix} in {output_dir}")
 
 
@@ -458,6 +519,9 @@ def run_backup(
     allowlist: Optional[SecretAllowlist] = None,
     trust_source_exemptions: bool = False,
     allow_flat: bool = False,
+    auto_drill: bool = True,
+    fail_on_oversized: bool = False,
+    no_rename_on_collision: bool = False,
     layout: Optional[Dict[str, object]] = None,
 ) -> Tuple[int, Dict[str, object]]:
     cats = list(selected_categories) if selected_categories is not None else resolve_categories(profile=profile)
@@ -567,16 +631,22 @@ def run_backup(
         payloads.append((item.rel_path, processed))
 
         # Detect cron / archived automation UUID identifiers across ALL included core text files
+        # (including heuristic bare 5-field crontab expressions with UUID on same or +/-1 adjacent line)
         if is_likely_text(processed):
             rel_low = item.rel_path.lower()
             text_body = processed.decode("utf-8", errors="replace")
             uuid_hits = UUID_RE.findall(text_body)
-            if uuid_hits and (
-                item.category == "automations"
-                or any(hint in rel_low for hint in CRON_ARCHIVE_PATH_HINTS)
-                or bool(CRON_CONTEXT_RE.search(text_body))
-            ):
-                cron_uuid_by_file[masked_rel] = len(uuid_hits)
+            if uuid_hits:
+                if (
+                    item.category == "automations"
+                    or any(hint in rel_low for hint in CRON_ARCHIVE_PATH_HINTS)
+                    or bool(CRON_CONTEXT_RE.search(text_body))
+                ):
+                    cron_uuid_by_file[masked_rel] = len(uuid_hits)
+                else:
+                    bare_cron_uuids = extract_bare_crontab_uuids(text_body)
+                    if bare_cron_uuids:
+                        cron_uuid_by_file[masked_rel] = len(bare_cron_uuids)
 
         manifest_files.append(
             {
@@ -741,6 +811,17 @@ def run_backup(
             )
     if oversized_excluded:
         sample = ", ".join(x["rel_path"] for x in oversized_excluded[:5])
+        if fail_on_oversized:
+            return 7, {
+                "status": "aborted_oversized_files",
+                "workspace": str(workspace),
+                "max_file_mb": max_file_mb,
+                "skipped_oversized_files": oversized_excluded,
+                "message": (
+                    f"{len(oversized_excluded)} file(s) exceeded --max-file-mb ({max_file_mb:g} MB) "
+                    f"with --fail-on-oversized enabled: {sample}"
+                ),
+            }
         warnings.append(
             f"{len(oversized_excluded)} file(s) skipped for exceeding --max-file-mb ({max_file_mb:g} MB): {sample}"
         )
@@ -895,18 +976,51 @@ def run_backup(
     if handover_bytes is not None:
         extras.append(("HANDOVER.md", handover_bytes))
 
-    artifacts: List[Dict[str, str]] = []
+    artifacts: List[Dict[str, object]] = []
+    auto_drill_summary: Dict[str, object] = {
+        "enabled": bool(execute and auto_drill),
+        "passed": None,
+        "results": [],
+    }
     if execute:
         output_dir.mkdir(parents=True, exist_ok=True)
         for fmt in formats:
             if fmt == "zip":
-                target_zip = _unique_artifact_path(output_dir, f"muse-backup-{stamp}", ".zip")
+                base_name = f"muse-backup-{stamp}.zip"
+                target_zip, collided = _unique_artifact_path(
+                    output_dir, f"muse-backup-{stamp}", ".zip", allow_rename=not no_rename_on_collision
+                )
                 p = write_zip_snapshot(target_zip, payloads, extras)
-                artifacts.append({"format": "zip", "path": str(p), "sha256": compute_artifact_sha256(p)})
+                if collided:
+                    warnings.append(
+                        f"Same-second archive '{base_name}' already existed; saved as '{p.name}' to prevent overwrite."
+                    )
+                artifacts.append(
+                    {
+                        "format": "zip",
+                        "path": str(p),
+                        "sha256": compute_artifact_sha256(p),
+                        "collision_renamed": collided,
+                    }
+                )
             elif fmt == "tar.gz":
-                target_tar = _unique_artifact_path(output_dir, f"muse-backup-{stamp}", ".tar.gz")
+                base_name = f"muse-backup-{stamp}.tar.gz"
+                target_tar, collided = _unique_artifact_path(
+                    output_dir, f"muse-backup-{stamp}", ".tar.gz", allow_rename=not no_rename_on_collision
+                )
                 p = write_targz_snapshot(target_tar, payloads, extras)
-                artifacts.append({"format": "tar.gz", "path": str(p), "sha256": compute_artifact_sha256(p)})
+                if collided:
+                    warnings.append(
+                        f"Same-second archive '{base_name}' already existed; saved as '{p.name}' to prevent overwrite."
+                    )
+                artifacts.append(
+                    {
+                        "format": "tar.gz",
+                        "path": str(p),
+                        "sha256": compute_artifact_sha256(p),
+                        "collision_renamed": collided,
+                    }
+                )
             elif fmt == "dir":
                 folder = dir_name or f"muse-backup-{stamp}"
                 p = write_dir_snapshot(
@@ -915,9 +1029,52 @@ def run_backup(
                     extras,
                     overwrite_dir=overwrite_dir,
                 )
-                artifacts.append({"format": "dir", "path": str(p), "sha256": compute_artifact_sha256(p)})
+                artifacts.append(
+                    {
+                        "format": "dir",
+                        "path": str(p),
+                        "sha256": compute_artifact_sha256(p),
+                        "collision_renamed": False,
+                    }
+                )
             else:
                 raise ValueError(f"Unsupported format: {fmt}")
+
+        # Default post-backup empty-directory restore drill (fails backup if drill fails!)
+        if auto_drill and artifacts:
+            drill_results: List[Dict[str, object]] = []
+            all_drills_ok = True
+            for art in artifacts:
+                d_code, d_rep = drill_restore(
+                    Path(str(art["path"])),
+                    expect_sha256=str(art["sha256"]),
+                )
+                art["drill_status"] = "passed" if d_code == 0 else "failed"
+                drill_results.append(
+                    {
+                        "format": art["format"],
+                        "path": art["path"],
+                        "passed": d_code == 0,
+                        "report": d_rep,
+                    }
+                )
+                if d_code != 0:
+                    all_drills_ok = False
+            auto_drill_summary = {
+                "enabled": True,
+                "passed": all_drills_ok,
+                "results": drill_results,
+            }
+            if not all_drills_ok:
+                return 6, {
+                    "status": "aborted_drill_failed",
+                    "executed": True,
+                    "snapshot_id": manifest["snapshot_id"],
+                    "workspace": str(workspace),
+                    "artifacts": artifacts,
+                    "auto_drill": auto_drill_summary,
+                    "message": "Post-backup automatic empty-directory restore drill FAILED — do not trust this artifact.",
+                }
 
     result = {
         "status": "success" if execute else "dry_run",
@@ -931,6 +1088,7 @@ def run_backup(
         "self_contained_restore_bundled": bundled_restore_bytes is not None,
         "handover_included": handover_bytes is not None,
         "handover_validation": handover_validation,
+        "auto_drill": auto_drill_summary,
         "artifacts": artifacts,
         "summary": manifest["summary"],
         "security": manifest["security"],
@@ -1017,6 +1175,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Allow single-layer (flat) layout in --secret-mode strict (rejected by default to catch wrong root paths).",
     )
     parser.add_argument("--max-file-mb", type=float, default=None, help="Skip files larger than N MB.")
+    parser.add_argument(
+        "--fail-on-oversized",
+        action="store_true",
+        help="Abort (exit code 7) instead of skipping with warning when any file exceeds --max-file-mb.",
+    )
+    parser.add_argument(
+        "--no-rename-on-collision",
+        action="store_true",
+        help="Refuse (instead of renaming to -01/-02 with warning) if a same-second .zip/.tar.gz archive already exists.",
+    )
+    parser.add_argument(
+        "--no-drill",
+        action="store_true",
+        help="Skip automatic post-backup empty-directory restore drill (enabled by default on --execute).",
+    )
     parser.add_argument(
         "--handover",
         help="Path to an agent-generated HANDOVER.md to validate, secret-scan, and bundle at archive root.",
@@ -1152,6 +1325,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             allowlist=allowlist,
             trust_source_exemptions=args.trust_source_exemptions,
             allow_flat=args.allow_flat,
+            auto_drill=not args.no_drill,
+            fail_on_oversized=args.fail_on_oversized,
+            no_rename_on_collision=args.no_rename_on_collision,
             layout=layout,
         )
     except (FileNotFoundError, FileExistsError, PermissionError, ValueError) as exc:
@@ -1189,6 +1365,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"BACKUP ABORTED (handover): {result['message']}")
         elif code == 5:
             print(f"BACKUP ABORTED (flat layout in strict mode): {result['message']}")
+        elif code == 6:
+            print(f"BACKUP ABORTED (auto-drill failed): {result['message']}")
+        elif code == 7:
+            print(f"BACKUP ABORTED (oversized files): {result['message']}")
         else:
             mode_label = "BACKUP COMPLETE" if execute else "DRY RUN (NO FILES WRITTEN)"
             print(f"[{mode_label}] {result['snapshot_id']}")
@@ -1245,9 +1425,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             if execute:
                 for art in result["artifacts"]:
-                    print(f"Artifact ({art['format']}) : {art['path']}")
+                    drill_tag = f"  [drill={art['drill_status']}]" if art.get("drill_status") else ""
+                    print(f"Artifact ({art['format']}) : {art['path']}{drill_tag}")
                     if art.get("sha256"):
                         print(f"  SHA-256        : {art['sha256']}")
+                ad = result.get("auto_drill") or {}
+                if ad.get("enabled"):
+                    print(f"Auto Drill       : {'PASSED' if ad.get('passed') else 'FAILED'} (isolated empty-dir extract + post-write SHA-256 + out-of-band hash checked)")
                 if result["artifacts"]:
                     first_art = result["artifacts"][0]
                     print()

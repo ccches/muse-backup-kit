@@ -1663,6 +1663,138 @@ class MuseBackupKitV13Tests(unittest.TestCase):
             self.assertIn("original_assets", hv["v111_sections_present"])
             self.assertIn("live_check_checklist", hv["v111_sections_present"])
 
+    def test_v112_bare_crontab_uuids_auto_drill_collision_and_oversized_gates(self) -> None:
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        import backup_muse
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "hatch-v112"
+            out = base / "out"
+            (ws / "workspace" / "custom-skills").mkdir(parents=True)
+            (ws / "your_files").mkdir(parents=True)
+            (ws / "SOUL.md").write_text("# Soul\nClean.\n", encoding="utf-8")
+            (ws / "MEMORY.md").write_text("# Memory\nClean.\n", encoding="utf-8")
+
+            # 1. Bare 5-field crontab heuristic positives (no word 'cron'/'schedule' in path or text!)
+            (ws / "your_files" / "ops.md").write_text(
+                "0 8 * * * /usr/bin/run --target 11111111-1111-1111-1111-111111111111\n\n"
+                "# Runner 22222222-2222-2222-2222-222222222222\n"
+                "*/15 * * * * /usr/bin/check\n\n"
+                "30 9 * * 1-5 /usr/bin/digest\n"
+                "# Ref 33333333-3333-3333-3333-333333333333\n\n"
+                "@daily /usr/bin/cleanup 44444444-4444-4444-4444-444444444444\n"
+                "\n\n\n\n"
+                "Unrelated far-away UUID: 99999999-9999-9999-9999-999999999999\n",
+                encoding="utf-8",
+            )
+            # Negative samples (MUST produce 0 false-positive bare-crontab UUID detections!)
+            (ws / "your_files" / "orders.md").write_text(
+                "Order ID: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\n"
+                "1 2 3 4 5 apples bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\n"
+                "* * * * *\n"
+                "Divider note cccccccc-cccc-cccc-cccc-cccccccccccc\n",
+                encoding="utf-8",
+            )
+
+            dry_res = run_cli(
+                BACKUP, "--workspace", str(ws), "--output", str(out), "--secret-mode", "strict", "--json"
+            )
+            self.assertEqual(dry_res.returncode, 0, dry_res.stderr)
+            d_data = json.loads(dry_res.stdout)
+            # Exactly 4 UUIDs from ops.md (far-away 9999... excluded; orders.md completely excluded!)
+            self.assertEqual(d_data["summary"]["cron_uuid_refs"]["count"], 4)
+            self.assertEqual(d_data["summary"]["cron_uuid_refs"]["files"], 1)
+            self.assertEqual(d_data["summary"]["cron_uuid_refs"]["sample_files"], ["your_files/ops.md"])
+
+            # 2. Default auto-drill runs on --execute and reports PASSED; --no-drill skips it
+            ex_cli = run_cli(
+                BACKUP, "--workspace", str(ws), "--output", str(out), "--format", "zip", "--execute"
+            )
+            self.assertEqual(ex_cli.returncode, 0, ex_cli.stderr)
+            self.assertIn("Auto Drill       : PASSED", ex_cli.stdout)
+
+            ex_j = run_cli(
+                BACKUP, "--workspace", str(ws), "--output", str(out), "--format", "zip", "--execute", "--json"
+            )
+            self.assertEqual(ex_j.returncode, 0, ex_j.stderr)
+            ex_data = json.loads(ex_j.stdout)
+            self.assertTrue(ex_data["auto_drill"]["enabled"])
+            self.assertTrue(ex_data["auto_drill"]["passed"])
+            self.assertEqual(ex_data["artifacts"][0]["drill_status"], "passed")
+
+            no_drill = run_cli(
+                BACKUP, "--workspace", str(ws), "--output", str(out), "--format", "zip", "--no-drill", "--execute", "--json"
+            )
+            self.assertEqual(no_drill.returncode, 0, no_drill.stderr)
+            self.assertFalse(json.loads(no_drill.stdout)["auto_drill"]["enabled"])
+
+            # Verify failed auto-drill aborts with exit code 6 (never pretends backup succeeded!)
+            orig_drill = backup_muse.drill_restore
+            try:
+                backup_muse.drill_restore = lambda *a, **kw: (2, {"status": "drill_failed", "details": {"verification": {"errors": ["simulated failure"]}}})
+                fail_code, fail_res = backup_muse.run_backup(
+                    workspace=ws,
+                    output_dir=base / "drill-fail-out",
+                    formats=["zip"],
+                    execute=True,
+                    auto_drill=True,
+                )
+                self.assertEqual(fail_code, 6)
+                self.assertEqual(fail_res["status"], "aborted_drill_failed")
+            finally:
+                backup_muse.drill_restore = orig_drill
+
+            # 3. Same-second zip collision warns when renaming (-01), and refuses with --no-rename-on-collision
+            coll_out = base / "coll-out"
+            # Pre-seed current second + next second filenames so collision is deterministic even across second boundaries
+            import datetime
+
+            now = datetime.datetime.now(datetime.timezone.utc)
+            coll_out.mkdir(parents=True)
+            for delta in range(0, 4):
+                st = (now + datetime.timedelta(seconds=delta)).strftime("%Y%m%d-%H%M%SZ")
+                (coll_out / f"muse-backup-{st}.zip").write_bytes(b"existing")
+
+            c_warn = run_cli(
+                BACKUP, "--workspace", str(ws), "--output", str(coll_out), "--format", "zip", "--execute", "--json"
+            )
+            self.assertEqual(c_warn.returncode, 0, c_warn.stderr)
+            cw_data = json.loads(c_warn.stdout)
+            self.assertTrue(cw_data["artifacts"][0]["collision_renamed"])
+            self.assertTrue(any("Same-second archive" in w for w in cw_data["warnings"]))
+
+            c_refuse = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ws),
+                "--output",
+                str(coll_out),
+                "--format",
+                "zip",
+                "--no-rename-on-collision",
+                "--execute",
+            )
+            self.assertEqual(c_refuse.returncode, 1)
+            self.assertIn("--no-rename-on-collision", c_refuse.stderr)
+
+            # 4. --fail-on-oversized aborts with exit code 7 instead of skipping
+            (ws / "your_files" / "large.txt").write_bytes(b"L" * 4096)
+            ov_fail = run_cli(
+                BACKUP,
+                "--workspace",
+                str(ws),
+                "--output",
+                str(out),
+                "--max-file-mb",
+                "0.001",
+                "--fail-on-oversized",
+                "--json",
+            )
+            self.assertEqual(ov_fail.returncode, 7)
+            self.assertEqual(json.loads(ov_fail.stdout)["status"], "aborted_oversized_files")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
