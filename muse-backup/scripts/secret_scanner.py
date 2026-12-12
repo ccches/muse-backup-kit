@@ -1,6 +1,18 @@
 #!/usr/bin/env python3
 """Shared secret scanning, span-union redaction, and auditable allowlist engine for muse-backup-kit.
 
+Architecture (v1.10.0):
+- Data-driven rule tables loaded from secret_rules.json (same directory):
+  1. vendor_prefixes: opaque vendor prefixes + length/charset thresholds (compiled across text,
+     binary, and filename scanners automatically — add a vendor by adding 1 JSON entry).
+  2. label_suffixes: token-suffix-driven compound label matching (arbitrary prefixes like
+     azure_/gcp_/db_/supabase_/app_, snake_case, kebab-case, dot.case, and camelCase).
+  3. connection_string_embedded_keys: standalone semicolon-delimited connection-string secrets
+     (AccountKey=, SharedAccessKey=, Password=, Pwd=, AccessKey=) independent of outer label.
+- Startup rule-table self-check (validate_rule_tables): verifies zero duplicate suffixes, zero
+  dead suffixes shadowed by shorter suffixes, zero duplicate vendor prefixes, and safe prefix
+  ordering (no shorter prefix shadowing a longer prefix).
+
 Single source of truth used by BOTH backup_muse.py AND inventory_runtime.py so no preview,
 Space purpose, cron snippet, or filename can ever bypass the main secret scanner.
 
@@ -16,6 +28,9 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+RULES_FILE = SCRIPT_DIR / "secret_rules.json"
+
 # Inline scoped/unscoped exemption marker:
 # - Unscoped:   muse-backup: allow-secret
 # - Scoped:     muse-backup: allow-secret[RULE_A, RULE_B]
@@ -25,131 +40,6 @@ INLINE_EXEMPT_MARKER = re.compile(
 )
 
 HEX_SHA_PREFIX_RE = re.compile(r"^[0-9a-f]{12,64}$")
-
-# Ordered text secret detection rules: (rule_name, regex, group_index_to_redact)
-# More specific rules come first; overlapping spans are merged into their union so no secret tail leaks.
-SECRET_PATTERNS: List[Tuple[str, re.Pattern[str], int]] = [
-    (
-        "PRIVATE_KEY_BLOCK",
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-        ),
-        0,
-    ),
-    ("GITHUB_TOKEN", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), 0),
-    ("GITHUB_PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), 0),
-    ("ANTHROPIC_KEY", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"), 0),
-    ("OPENAI_OR_STRIPE_KEY", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"), 0),
-    ("OPENAI_KEY", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}\b"), 0),
-    ("AWS_ACCESS_KEY", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), 0),
-    (
-        "AWS_SECRET_ACCESS_KEY",
-        re.compile(
-            r"""(?i)\b(?:[a-z0-9]+[_-])?(?:secret[_-]?access[_-]?key|access[_-]?key[_-]?secret)\b["']?\s*[:=]\s*["']?([A-Za-z0-9/+=_-]{16,128})["']?"""
-        ),
-        1,
-    ),
-    ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), 0),
-    ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"), 0),
-    ("META_ACCESS_TOKEN", re.compile(r"\bEAA[A-Za-z0-9]{30,}\b"), 0),
-    ("NPM_TOKEN", re.compile(r"\bnpm_[A-Za-z0-9]{30,}\b"), 0),
-    ("PYPI_TOKEN", re.compile(r"\bpypi-AgEI[A-Za-z0-9_-]{30,}\b"), 0),
-    ("SENDGRID_KEY", re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"), 0),
-    (
-        "JWT_TOKEN",
-        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-        0,
-    ),
-    (
-        "BEARER_HEADER",
-        re.compile(r"""(?i)\bAuthorization\s*[:=]\s*["']?Bearer\s+([A-Za-z0-9_\-./+=]{10,})["']?"""),
-        1,
-    ),
-    (
-        "BEARER_TOKEN",
-        re.compile(r"\bBearer\s+([A-Za-z0-9_\-./+=]{16,})"),
-        1,
-    ),
-    (
-        "URL_CREDENTIAL",
-        re.compile(r"""\b[a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^/\s:@]{1,64}:([^/\s@]{6,128})@[^\s"'<>]+"""),
-        1,
-    ),
-    (
-        "COOKIE_SESSION",
-        re.compile(
-            r"""(?i)\b(?:set-cookie|cookie)\s*[:=]\s*["']?([^\r\n"']*(?:session|session[_-]?id|sid|sessid|token|auth|jwt|csrf|connect\.sid)\s*=\s*[A-Za-z0-9_\-./+=%]{8,}[^\r\n"']*)"""
-        ),
-        1,
-    ),
-    (
-        "SESSION_COOKIE_KV",
-        re.compile(
-            r"""(?i)\b(?:session|session[_-]?id|sessid|connect\.sid|auth[_-]?session|csrftoken|session_token|sid)\s*=\s*["']?([A-Za-z0-9_\-./+=%]{8,})["']?"""
-        ),
-        1,
-    ),
-    (
-        "TOKEN_OR_SECRET_ASSIGNMENT",
-        re.compile(
-            r"""(?i)\b(?:[a-z0-9]+[_-]){0,4}(?:secret[_-]?access[_-]?key|access[_-]?key[_-]?secret|api[_-]?key|api[_-]?secret|access[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|service[_-]?account[_-]?key|auth[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|security[_-]?token|bearer[_-]?token|auth[_-]?token|bot[_-]?token|api[_-]?token|id[_-]?token|private[_-]?token|client[_-]?secret|app[_-]?secret|consumer[_-]?secret|webhook[_-]?secret|signing[_-]?secret|encryption[_-]?secret|token|secret)\b["']?\s*[:=]\s*["']?([A-Za-z0-9_\-./+=]{10,})["']?"""
-        ),
-        1,
-    ),
-    (
-        "PASSWORD_ASSIGNMENT",
-        re.compile(
-            r"""(?i)\b(?:[a-z0-9]+[_-]){0,4}(?:password|passwd|pwd|passphrase)\b["']?\s*[:=]\s*["']?([^\s"'`,;]{8,128})["']?"""
-        ),
-        1,
-    ),
-    (
-        "CHINESE_SECRET",
-        re.compile(r"""(?:密码|口令|密钥|秘钥|令牌|私钥|授权码)["'」』]?\s*[:：=]\s*["'「『]?([^\s"'」』,，;；]{6,128})["'」』]?"""),
-        1,
-    ),
-]
-
-# Byte-level patterns for scanning binary / non-UTF-8 files so embedded secrets never slip through
-BINARY_SECRET_PATTERNS: List[Tuple[str, re.Pattern[bytes]]] = [
-    ("BINARY_PRIVATE_KEY_BLOCK", re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("BINARY_GITHUB_TOKEN", re.compile(rb"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}")),
-    ("BINARY_GITHUB_PAT", re.compile(rb"github_pat_[A-Za-z0-9_]{20,}")),
-    ("BINARY_ANTHROPIC_KEY", re.compile(rb"sk-ant-[A-Za-z0-9_-]{20,}")),
-    ("BINARY_OPENAI_OR_STRIPE_KEY", re.compile(rb"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}")),
-    ("BINARY_OPENAI_KEY", re.compile(rb"sk-(?:proj-)?[A-Za-z0-9_-]{24,}")),
-    ("BINARY_AWS_ACCESS_KEY", re.compile(rb"(?:AKIA|ASIA)[0-9A-Z]{16}")),
-    (
-        "BINARY_AWS_SECRET_ACCESS_KEY",
-        re.compile(
-            rb"""(?i)(?:[a-z0-9]+[_-])?(?:secret[_-]?access[_-]?key|access[_-]?key[_-]?secret)["']?\s*[:=]\s*["']?[A-Za-z0-9/+=_-]{16,128}["']?"""
-        ),
-    ),
-    ("BINARY_GOOGLE_API_KEY", re.compile(rb"AIza[0-9A-Za-z_-]{35}")),
-    ("BINARY_SLACK_TOKEN", re.compile(rb"xox[baprs]-[0-9A-Za-z-]{10,}")),
-    ("BINARY_META_ACCESS_TOKEN", re.compile(rb"EAA[A-Za-z0-9]{30,}")),
-    ("BINARY_NPM_TOKEN", re.compile(rb"npm_[A-Za-z0-9]{30,}")),
-    ("BINARY_PYPI_TOKEN", re.compile(rb"pypi-AgEI[A-Za-z0-9_-]{30,}")),
-    ("BINARY_SENDGRID_KEY", re.compile(rb"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}")),
-    ("BINARY_JWT_TOKEN", re.compile(rb"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
-    ("BINARY_BEARER_TOKEN", re.compile(rb"(?i)Bearer\s+[A-Za-z0-9_\-./+=]{16,}")),
-    (
-        "BINARY_URL_CREDENTIAL",
-        re.compile(rb"[a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^/\s:@]{1,64}:[^/\s@]{6,128}@[^\s\"'<>]+"),
-    ),
-    (
-        "BINARY_COOKIE_SESSION",
-        re.compile(
-            rb"""(?i)(?:set-cookie|cookie)\s*[:=]\s*["']?[^\r\n"']*(?:session|sid|sessid|token|auth|jwt|csrf)\s*=\s*[A-Za-z0-9_\-./+=%]{8,}"""
-        ),
-    ),
-    (
-        "BINARY_TOKEN_OR_PASSWORD",
-        re.compile(
-            rb"""(?i)(?:[a-z0-9]+[_-]){0,4}(?:api[_-]?key|api[_-]?secret|access[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|client[_-]?secret|webhook[_-]?secret|token|secret|password|passwd|passphrase)["']?\s*[:=]\s*["']?[A-Za-z0-9_\-./+=]{10,}["']?"""
-        ),
-    ),
-]
 
 PLACEHOLDER_SUBSTRINGS = (
     "redacted",
@@ -212,11 +102,309 @@ NON_SECRET_LITERAL_WORDS = {
     "interactive",
 }
 
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_TOKEN_SPLIT_RE = re.compile(r"[_.\-]+")
+# Match label + separator only (never swallows sibling assignments on the same line)
+_LABEL_ASSIGN_HEAD_RE = re.compile(r"""\b([A-Za-z][A-Za-z0-9_.-]{1,80})["']?\s*[:=]\s*""")
+_VAL_QUOTED_DQ_RE = re.compile(r'"([^"\r\n]{1,512})"')
+_VAL_QUOTED_SQ_RE = re.compile(r"'([^'\r\n]{1,512})'")
+_VAL_UNQUOTED_TOKEN_RE = re.compile(r"([A-Za-z0-9_\-./+=]{1,512})")
+_VAL_UNQUOTED_PASS_RE = re.compile(r"""([^\s"'`,;]{1,256})""")
+_VAL_UNQUOTED_CONN_RE = re.compile(r"""([^\s"'`]{1,512})""")
+_CONN_STR_CRED_HINT_RE = re.compile(
+    r"(?i)(?:(?:accountkey|sharedaccesskey|password|pwd|accesskey|secret|token)\s*=|://[^/\s:@]{1,64}:[^/\s@]{6,128}@)"
+)
+_OPAQUE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-./+=]{10,}$")
+_PASSWORD_VAL_RE = re.compile(r"""^[^\s"'`,;]{8,128}$""")
+
+
+def tokenize_label(label: str) -> Tuple[str, ...]:
+    """Normalize snake_case / kebab-case / dot.case / camelCase label into lowercase token tuple."""
+    expanded = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", label).lower()
+    return tuple(tok for tok in _TOKEN_SPLIT_RE.split(expanded) if tok)
+
+
+def validate_rule_tables(rules: Dict[str, object]) -> None:
+    """Startup self-check for secret_rules.json:
+    1. No duplicate vendor prefixes; no earlier shorter prefix shadowing a later longer prefix.
+    2. No duplicate label suffixes (within or across groups).
+    3. No dead label suffix shadowed/swallowed by a shorter suffix (e.g. service_account_key under account_key).
+    4. No duplicate connection-string embedded keys; valid positive thresholds.
+    """
+    if not isinstance(rules, dict):
+        raise ValueError("secret_rules.json must be a JSON object.")
+
+    # 1. Validate vendor_prefixes
+    vendor_entries = rules.get("vendor_prefixes")
+    if not isinstance(vendor_entries, list) or not vendor_entries:
+        raise ValueError("secret_rules.json: 'vendor_prefixes' must be a non-empty list.")
+    seen_prefixes: List[str] = []
+    seen_prefix_set: Set[str] = set()
+    for idx, entry in enumerate(vendor_entries):
+        if not isinstance(entry, dict):
+            raise ValueError(f"vendor_prefixes[{idx}] must be an object.")
+        rule_name = str(entry.get("rule") or "").strip()
+        prefixes = entry.get("prefixes")
+        if not rule_name or not isinstance(prefixes, list) or not prefixes:
+            raise ValueError(f"vendor_prefixes[{idx}] requires non-empty 'rule' and 'prefixes'.")
+        has_custom = bool(entry.get("custom_body_regex"))
+        if not has_custom:
+            body_chars = str(entry.get("body_chars") or "")
+            min_len = entry.get("min_body_len")
+            exact_len = entry.get("exact_body_len")
+            if not body_chars or (min_len is None and exact_len is None):
+                raise ValueError(
+                    f"vendor_prefixes[{idx}] ({rule_name}) needs 'body_chars' and 'min_body_len' or 'exact_body_len'."
+                )
+            length_val = int(exact_len if exact_len is not None else min_len)
+            if length_val < 8:
+                raise ValueError(f"vendor_prefixes[{idx}] ({rule_name}) body length threshold must be >= 8.")
+        for pref in prefixes:
+            p_str = str(pref)
+            if not p_str:
+                raise ValueError(f"vendor_prefixes[{idx}] ({rule_name}) contains an empty prefix.")
+            if p_str in seen_prefix_set:
+                raise ValueError(f"Duplicate vendor prefix in secret_rules.json: {p_str!r}")
+            for earlier in seen_prefixes:
+                if p_str.startswith(earlier):
+                    raise ValueError(
+                        f"Vendor prefix ordering error: shorter prefix {earlier!r} precedes longer "
+                        f"prefix {p_str!r} and would shadow it."
+                    )
+            seen_prefix_set.add(p_str)
+            seen_prefixes.append(p_str)
+
+    # 2. Validate label_suffixes (no duplicates, no dead shadowed suffixes)
+    label_groups = rules.get("label_suffixes")
+    if not isinstance(label_groups, dict) or not label_groups:
+        raise ValueError("secret_rules.json: 'label_suffixes' must be a non-empty object.")
+
+    all_suffix_tuples: List[Tuple[Tuple[str, ...], str, str]] = []
+    seen_suffix_map: Dict[Tuple[str, ...], str] = {}
+    for group_name, cfg in label_groups.items():
+        if not isinstance(cfg, dict):
+            raise ValueError(f"label_suffixes.{group_name} must be an object.")
+        if not str(cfg.get("rule") or "").strip():
+            raise ValueError(f"label_suffixes.{group_name} requires 'rule'.")
+        if int(cfg.get("min_value_len", 0)) < 6:
+            raise ValueError(f"label_suffixes.{group_name} min_value_len must be >= 6.")
+        suffixes = cfg.get("suffixes")
+        if not isinstance(suffixes, list) or not suffixes:
+            raise ValueError(f"label_suffixes.{group_name} requires non-empty 'suffixes'.")
+        for raw_suf in suffixes:
+            tok_tuple = tokenize_label(str(raw_suf))
+            if not tok_tuple:
+                raise ValueError(f"label_suffixes.{group_name} contains empty suffix {raw_suf!r}.")
+            if tok_tuple in seen_suffix_map:
+                raise ValueError(
+                    f"Duplicate label suffix {raw_suf!r} in {group_name} "
+                    f"(already defined in {seen_suffix_map[tok_tuple]})."
+                )
+            seen_suffix_map[tok_tuple] = group_name
+            all_suffix_tuples.append((tok_tuple, str(raw_suf), group_name))
+
+    # Check no longer suffix is swallowed/shadowed by a shorter suffix
+    for short_t, short_raw, short_grp in all_suffix_tuples:
+        for long_t, long_raw, long_grp in all_suffix_tuples:
+            if len(long_t) > len(short_t) and long_t[-len(short_t) :] == short_t:
+                raise ValueError(
+                    f"Dead/shadowed label suffix {long_raw!r} ({long_grp}) is swallowed by shorter "
+                    f"suffix {short_raw!r} ({short_grp}). Remove the redundant longer suffix."
+                )
+
+    # 3. Validate connection_string_embedded_keys
+    cs_cfg = rules.get("connection_string_embedded_keys")
+    if not isinstance(cs_cfg, dict):
+        raise ValueError("secret_rules.json: 'connection_string_embedded_keys' is required.")
+    cs_keys = cs_cfg.get("keys")
+    if not isinstance(cs_keys, list) or not cs_keys:
+        raise ValueError("connection_string_embedded_keys.keys must be a non-empty list.")
+    seen_cs: Set[str] = set()
+    for k in cs_keys:
+        kl = str(k).strip().lower()
+        if not kl:
+            raise ValueError("connection_string_embedded_keys contains empty key.")
+        if kl in seen_cs:
+            raise ValueError(f"Duplicate connection_string_embedded_keys entry: {k!r}")
+        seen_cs.add(kl)
+    if int(cs_cfg.get("min_value_len", 0)) < 6:
+        raise ValueError("connection_string_embedded_keys.min_value_len must be >= 6.")
+
+
+def _load_rules_file(path: Path = RULES_FILE) -> Dict[str, object]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    validate_rule_tables(data)
+    return data
+
+
+def _compile_vendor_patterns(
+    vendor_entries: Sequence[Dict[str, object]],
+) -> Tuple[
+    List[Tuple[str, re.Pattern[str], int]],
+    List[Tuple[str, re.Pattern[bytes]]],
+    List[Tuple[str, re.Pattern[str]]],
+]:
+    text_pats: List[Tuple[str, re.Pattern[str], int]] = []
+    bin_pats: List[Tuple[str, re.Pattern[bytes]]] = []
+    glued_pats: List[Tuple[str, re.Pattern[str]]] = []
+
+    for entry in vendor_entries:
+        rule_name = str(entry["rule"])
+        pref_alt = "|".join(re.escape(str(p)) for p in entry["prefixes"])
+        if entry.get("custom_body_regex"):
+            body_re = str(entry["custom_body_regex"])
+        else:
+            chars = str(entry["body_chars"])
+            if entry.get("exact_body_len") is not None:
+                body_re = f"[{chars}]{{{int(entry['exact_body_len'])}}}"
+            else:
+                body_re = f"[{chars}]{{{int(entry['min_body_len'])},}}"
+
+        core_re = f"(?:{pref_alt}){body_re}"
+        text_pats.append((rule_name, re.compile(rf"\b{core_re}\b"), 0))
+        bin_pats.append((f"BINARY_{rule_name}", re.compile(core_re.encode("ascii"))))
+        glued_pats.append((rule_name, re.compile(core_re)))
+
+    return text_pats, bin_pats, glued_pats
+
+
+def _compile_conn_string_embedded_patterns(
+    cs_cfg: Dict[str, object],
+) -> Tuple[Tuple[str, re.Pattern[str], int], Tuple[str, re.Pattern[bytes]]]:
+    rule_name = str(cs_cfg["rule"])
+    min_len = int(cs_cfg["min_value_len"])
+    keys_alt = "|".join(re.escape(str(k)) for k in cs_cfg["keys"])
+    # Matches genuine semicolon-delimited connection strings (e.g. Azure/SQL/ServiceBus):
+    # either preceded by a `Key=Value;` segment OR followed by a `;Key=Value` segment.
+    text_re = re.compile(
+        rf"""(?i)(?:[A-Za-z][A-Za-z0-9 _.-]{{1,40}}=[^;\r\n"']{{1,128}};\s*(?:{keys_alt})\s*=\s*([^\s;"'`<>]{{{min_len},256}})|\b(?:{keys_alt})\s*=\s*([^\s;"'`<>]{{{min_len},256}})\s*;\s*[A-Za-z][A-Za-z0-9 _.-]{{1,40}}=)"""
+    )
+    bin_re = re.compile(
+        rf"""(?i)(?:[A-Za-z][A-Za-z0-9 _.-]{{1,40}}=[^;\r\n"']{{1,128}};\s*(?:{keys_alt})\s*=\s*[^\s;"'`<>]{{{min_len},256}}|(?:{keys_alt})\s*=\s*[^\s;"'`<>]{{{min_len},256}}\s*;\s*[A-Za-z][A-Za-z0-9 _.-]{{1,40}}=)""".encode(
+            "ascii"
+        )
+    )
+    return (rule_name, text_re, 1), (f"BINARY_{rule_name}", bin_re)
+
+
+def _build_suffix_lookup(
+    label_groups: Dict[str, Dict[str, object]],
+) -> Tuple[Dict[Tuple[str, ...], Tuple[str, str, Dict[str, object]]], int, re.Pattern[bytes]]:
+    lookup: Dict[Tuple[str, ...], Tuple[str, str, Dict[str, object]]] = {}
+    max_tokens = 1
+    bin_suffix_alts: List[str] = []
+
+    for group_name, cfg in label_groups.items():
+        rule_name = str(cfg["rule"])
+        for raw_suf in cfg["suffixes"]:
+            toks = tokenize_label(str(raw_suf))
+            lookup[toks] = (group_name, rule_name, cfg)
+            max_tokens = max(max_tokens, len(toks))
+            bin_suffix_alts.append("[_-]?".join(re.escape(t) for t in toks))
+
+    bin_label_re = re.compile(
+        (
+            r"""(?i)(?:[a-z0-9]+[_-]){0,6}(?:"""
+            + "|".join(bin_suffix_alts)
+            + r""")["']?\s*[:=]\s*["']?[A-Za-z0-9_\-./+=]{10,}["']?"""
+        ).encode("ascii")
+    )
+    return lookup, max_tokens, bin_label_re
+
+
+# Load and self-check rule tables at import time!
+RULE_TABLES = _load_rules_file(RULES_FILE)
+_VENDOR_TEXT_PATTERNS, _VENDOR_BINARY_PATTERNS, _VENDOR_GLUED_PATTERNS = _compile_vendor_patterns(
+    RULE_TABLES["vendor_prefixes"]
+)
+_CONN_EMBED_TEXT_SPEC, _CONN_EMBED_BINARY_SPEC = _compile_conn_string_embedded_patterns(
+    RULE_TABLES["connection_string_embedded_keys"]
+)
+_SUFFIX_LOOKUP, _MAX_SUFFIX_TOKENS, _BINARY_SUFFIX_LABEL_RE = _build_suffix_lookup(
+    RULE_TABLES["label_suffixes"]
+)
+
+# Ordered regex-based text secret detection rules: (rule_name, regex, group_index_to_redact)
+# Note: Suffix-driven label assignments (from secret_rules.json) run right after regex rules
+# and merge via overlapping span-union so no secret tail can ever leak.
+SECRET_PATTERNS: List[Tuple[str, re.Pattern[str], int]] = [
+    (
+        "PRIVATE_KEY_BLOCK",
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        0,
+    ),
+    *_VENDOR_TEXT_PATTERNS,
+    (
+        "JWT_TOKEN",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+        0,
+    ),
+    (
+        "BEARER_HEADER",
+        re.compile(r"""(?i)\bAuthorization\s*[:=]\s*["']?Bearer\s+([A-Za-z0-9_\-./+=]{10,})["']?"""),
+        1,
+    ),
+    (
+        "BEARER_TOKEN",
+        re.compile(r"\bBearer\s+([A-Za-z0-9_\-./+=]{16,})"),
+        1,
+    ),
+    (
+        "URL_CREDENTIAL",
+        re.compile(r"""\b[a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^/\s:@]{1,64}:([^/\s@]{6,128})@[^\s"'<>]+"""),
+        1,
+    ),
+    _CONN_EMBED_TEXT_SPEC,
+    (
+        "COOKIE_SESSION",
+        re.compile(
+            r"""(?i)\b(?:set-cookie|cookie)\s*[:=]\s*["']?([^\r\n"']*(?:session|session[_-]?id|sid|sessid|token|auth|jwt|csrf|connect\.sid)\s*=\s*[A-Za-z0-9_\-./+=%]{8,}[^\r\n"']*)"""
+        ),
+        1,
+    ),
+    (
+        "SESSION_COOKIE_KV",
+        re.compile(
+            r"""(?i)\b(?:session|session[_-]?id|sessid|connect\.sid|auth[_-]?session|csrftoken|session_token|sid)\s*=\s*["']?([A-Za-z0-9_\-./+=%]{8,})["']?"""
+        ),
+        1,
+    ),
+    (
+        "CHINESE_SECRET",
+        re.compile(
+            r"""(?:密码|口令|密钥|秘钥|令牌|私钥|授权码)["'」』]?\s*[:：=]\s*["'「『]?([^\s"'」』,，;；]{6,128})["'」』]?"""
+        ),
+        1,
+    ),
+]
+
+# Byte-level patterns for scanning binary / non-UTF-8 files (data-driven from secret_rules.json)
+BINARY_SECRET_PATTERNS: List[Tuple[str, re.Pattern[bytes]]] = [
+    ("BINARY_PRIVATE_KEY_BLOCK", re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    *_VENDOR_BINARY_PATTERNS,
+    ("BINARY_JWT_TOKEN", re.compile(rb"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("BINARY_BEARER_TOKEN", re.compile(rb"(?i)Bearer\s+[A-Za-z0-9_\-./+=]{16,}")),
+    (
+        "BINARY_URL_CREDENTIAL",
+        re.compile(rb"[a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^/\s:@]{1,64}:[^/\s@]{6,128}@[^\s\"'<>]+"),
+    ),
+    _CONN_EMBED_BINARY_SPEC,
+    (
+        "BINARY_COOKIE_SESSION",
+        re.compile(
+            rb"""(?i)(?:set-cookie|cookie)\s*[:=]\s*["']?[^\r\n"']*(?:session|sid|sessid|token|auth|jwt|csrf)\s*=\s*[A-Za-z0-9_\-./+=%]{8,}"""
+        ),
+    ),
+    ("BINARY_TOKEN_OR_PASSWORD", _BINARY_SUFFIX_LABEL_RE),
+]
+
 
 class SecretAllowlist:
     """Auditable allowlist for verified false-positive secret scanner findings.
 
-    Hardening rules (v1.8):
+    Hardening rules:
     - `path_lines` entries MUST include `line_sha256` (12-64 lowercase hex chars of SHA-256 of
       the stripped line) so line-number drift can never silently exempt a newly added secret.
     - `paths` globs match full workspace-relative paths ONLY (never bare filenames).
@@ -438,6 +626,80 @@ def match_inline_exemption(line_text: str, rule_name: str) -> Optional[str]:
     return None
 
 
+def _match_suffix_group(label: str) -> Optional[Tuple[str, str, Dict[str, object]]]:
+    """Match label's trailing tokens against _SUFFIX_LOOKUP (arbitrary prefix allowed)."""
+    tokens = tokenize_label(label)
+    if not tokens:
+        return None
+    max_n = min(len(tokens), _MAX_SUFFIX_TOKENS)
+    for n in range(max_n, 0, -1):
+        tail = tokens[-n:]
+        hit = _SUFFIX_LOOKUP.get(tail)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _collect_suffix_label_hits(text: str, base_prio: int) -> List[Tuple[int, int, int, str]]:
+    """Find compound label assignments driven by secret_rules.json label_suffixes table."""
+    hits: List[Tuple[int, int, int, str]] = []
+    group_prio_offset = {"token_or_secret": 0, "password": 1, "connection_string": 2}
+
+    for m in _LABEL_ASSIGN_HEAD_RE.finditer(text):
+        label = m.group(1)
+        matched = _match_suffix_group(label)
+        if matched is None:
+            continue
+        group_name, rule_name, cfg = matched
+        val_pos = m.end()
+        if val_pos >= len(text):
+            continue
+
+        ch = text[val_pos]
+        if ch == '"':
+            vm = _VAL_QUOTED_DQ_RE.match(text, val_pos)
+        elif ch == "'":
+            vm = _VAL_QUOTED_SQ_RE.match(text, val_pos)
+        elif group_name == "connection_string":
+            vm = _VAL_UNQUOTED_CONN_RE.match(text, val_pos)
+        elif group_name == "password":
+            vm = _VAL_UNQUOTED_PASS_RE.match(text, val_pos)
+        else:
+            vm = _VAL_UNQUOTED_TOKEN_RE.match(text, val_pos)
+
+        if not vm:
+            continue
+        val = vm.group(1)
+        span_s, span_e = vm.start(1), vm.end(1)
+
+        min_len = int(cfg["min_value_len"])
+        if len(val) < min_len or is_placeholder(val):
+            continue
+
+        if group_name == "token_or_secret":
+            if not _OPAQUE_TOKEN_RE.fullmatch(val):
+                continue
+        elif group_name == "password":
+            max_len = int(cfg.get("max_value_len", 128))
+            if len(val) > max_len or not _PASSWORD_VAL_RE.fullmatch(val):
+                continue
+        elif group_name == "connection_string":
+            # Require either an embedded credential inside the connection string OR an opaque secret token
+            # (prevents false positives on harmless `Host=db.internal;Port=5432;Database=app`)
+            if not _CONN_STR_CRED_HINT_RE.search(val) and not _OPAQUE_TOKEN_RE.fullmatch(val):
+                continue
+            # Also skip if every embedded key value in a doc template is a <placeholder>
+            if "<" in val and ">" in val and not any(
+                not is_placeholder(cm.group(1) or cm.group(2) or "")
+                for cm in _CONN_EMBED_TEXT_SPEC[1].finditer(val)
+            ):
+                continue
+
+        prio = base_prio + group_prio_offset.get(group_name, 3)
+        hits.append((span_s, span_e, prio, rule_name))
+    return hits
+
+
 def scan_binary_secrets(
     raw: bytes,
     rel_path: str,
@@ -478,6 +740,26 @@ def scan_binary_secrets(
     return findings, exempted
 
 
+def _collect_regex_hits(text: str) -> List[Tuple[int, int, int, str]]:
+    raw_hits: List[Tuple[int, int, int, str]] = []
+    for prio, (rule_name, pattern, group_idx) in enumerate(SECRET_PATTERNS):
+        for m in pattern.finditer(text):
+            if rule_name == _CONN_EMBED_TEXT_SPEC[0]:
+                # Two-branch regex: group 1 (;Key=Val) or group 2 (Key=Val;)
+                g_idx = 1 if m.group(1) is not None else 2
+                secret_val = m.group(g_idx)
+                span_s, span_e = m.start(g_idx), m.end(g_idx)
+            else:
+                secret_val = m.group(group_idx)
+                span_s, span_e = m.start(group_idx), m.end(group_idx)
+            if not secret_val or is_placeholder(secret_val):
+                continue
+            if span_e <= span_s:
+                continue
+            raw_hits.append((span_s, span_e, prio, rule_name))
+    return raw_hits
+
+
 def scan_and_redact_text(
     text: str,
     rel_path: str,
@@ -487,7 +769,7 @@ def scan_and_redact_text(
     line_offset: int = 0,
     always_redact_output: bool = False,
 ) -> Tuple[str, List[Dict[str, object]], List[Dict[str, object]]]:
-    """Scan UTF-8 text using SECRET_PATTERNS with overlapping span-union merging.
+    """Scan UTF-8 text using regex rules + suffix-table label rules with overlapping span-union merging.
 
     - Overlapping matches across rules are merged into a single union span [min_start, max_end)
       so NO overlapping tail can ever leak into masked_context or redacted text.
@@ -496,17 +778,8 @@ def scan_and_redact_text(
       are always replaced with [REDACTED:RULE] in the returned text regardless of secret_mode.
     """
     lines = text.splitlines()
-    # Collect all raw hits: (start, end, rule_priority, rule_name)
-    raw_hits: List[Tuple[int, int, int, str]] = []
-    for prio, (rule_name, pattern, group_idx) in enumerate(SECRET_PATTERNS):
-        for m in pattern.finditer(text):
-            secret_val = m.group(group_idx)
-            if not secret_val or is_placeholder(secret_val):
-                continue
-            span_s, span_e = m.start(group_idx), m.end(group_idx)
-            if span_e <= span_s:
-                continue
-            raw_hits.append((span_s, span_e, prio, rule_name))
+    raw_hits = _collect_regex_hits(text)
+    raw_hits.extend(_collect_suffix_label_hits(text, base_prio=len(SECRET_PATTERNS)))
 
     if not raw_hits:
         return text, [], []
@@ -536,7 +809,6 @@ def scan_and_redact_text(
     for cluster in clusters:
         union_s = min(h[0] for h in cluster)
         union_e = max(h[1] for h in cluster)
-        # Primary rule = highest-priority (lowest index in SECRET_PATTERNS) rule in cluster
         cluster_by_prio = sorted(cluster, key=lambda h: (h[2], h[0]))
         primary_rule = cluster_by_prio[0][3]
 
@@ -544,13 +816,10 @@ def scan_and_redact_text(
         reported_line_no = local_line_no + line_offset
         line_text = lines[local_line_no - 1] if 1 <= local_line_no <= len(lines) else ""
 
-        # Record union span on every line covered by this cluster (handles multi-line PEM blocks too)
         end_line_no = text.count("\n", 0, max(union_s, union_e - 1)) + 1
         for ln in range(local_line_no, end_line_no + 1):
             spans_by_line.setdefault(ln, []).append((union_s, union_e))
 
-        # Check exemption: an overlapping cluster is exempted ONLY if the primary rule is exempted
-        # AND no longer/different rule in the cluster extends beyond an exempted span unexempted.
         def _find_exemption(r_name: str) -> Optional[str]:
             ex: Optional[str] = None
             if trust_source_exemptions:
@@ -562,8 +831,6 @@ def scan_and_redact_text(
             return ex
 
         primary_ex = _find_exemption(primary_rule)
-        # Verify whether any other rule in the cluster covers bytes outside the primary span
-        # and is NOT exempted (prevents a short exempted rule from swallowing a longer real secret)
         primary_end = max(h[1] for h in cluster if h[3] == primary_rule)
         primary_start = min(h[0] for h in cluster if h[3] == primary_rule)
         uncovered_active_rule: Optional[str] = None
@@ -665,35 +932,14 @@ def scan_path_secrets(
     The returned findings always use masked_rel_path so raw tokens in filenames NEVER leak into
     MANIFEST.json, CLI output, or JSON reports.
     """
-    # Replace path separators & underscores lightly? Keep original string for standard rules,
-    # AND check each path segment with `_` split if a vendor token is prefixed with `foo_ghp_...`!
-    raw_hits: List[Tuple[int, int, int, str]] = []
-    for prio, (rule_name, pattern, group_idx) in enumerate(SECRET_PATTERNS):
-        for m in pattern.finditer(rel_path):
-            secret_val = m.group(group_idx)
-            if not secret_val or is_placeholder(secret_val):
-                continue
-            s, e = m.start(group_idx), m.end(group_idx)
-            if e > s:
-                raw_hits.append((s, e, prio, rule_name))
+    raw_hits = _collect_regex_hits(rel_path)
+    raw_hits.extend(_collect_suffix_label_hits(rel_path, base_prio=len(SECRET_PATTERNS)))
 
-    # Also detect vendor tokens glued after underscores/hyphens in filenames (e.g. notes_ghp_xxx.md)
-    glued_patterns: List[Tuple[str, re.Pattern[str]]] = [
-        ("GITHUB_TOKEN", re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}")),
-        ("GITHUB_PAT", re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
-        ("ANTHROPIC_KEY", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
-        ("OPENAI_OR_STRIPE_KEY", re.compile(r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}")),
-        ("OPENAI_KEY", re.compile(r"sk-(?:proj-)?[A-Za-z0-9_-]{24,}")),
-        ("AWS_ACCESS_KEY", re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}")),
-        ("GOOGLE_API_KEY", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
-        ("SLACK_TOKEN", re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}")),
-        ("META_ACCESS_TOKEN", re.compile(r"EAA[A-Za-z0-9]{30,}")),
-        ("NPM_TOKEN", re.compile(r"npm_[A-Za-z0-9]{30,}")),
-        ("PYPI_TOKEN", re.compile(r"pypi-AgEI[A-Za-z0-9_-]{30,}")),
-        ("SENDGRID_KEY", re.compile(r"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}")),
-        ("JWT_TOKEN", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    # Also detect data-driven vendor prefixes glued after underscores/hyphens (e.g. notes_ghp_xxx.md)
+    base_prio = len(SECRET_PATTERNS) + 10
+    glued_patterns = list(_VENDOR_GLUED_PATTERNS) + [
+        ("JWT_TOKEN", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"))
     ]
-    base_prio = len(SECRET_PATTERNS)
     for idx, (rule_name, pat) in enumerate(glued_patterns):
         for m in pat.finditer(rel_path):
             val = m.group(0)

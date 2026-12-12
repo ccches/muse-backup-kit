@@ -1,6 +1,6 @@
 # Muse Backup Kit (`muse-backup-kit`)
 
-一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **核心状态安全备份、校验与恢复工具包**（`v1.9.0`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
+一个面向 **Meta Muse Secure VM 真实双层结构**（`/home/hatch` + `/home/hatch/workspace/`）的 **核心状态安全备份、校验与恢复工具包**（`v1.10.0`，符合开放 Agent Skills `SKILL.md` 规范，纯 Python 3 标准库零依赖）。
 
 > **重要范围说明（先看这一条，避免误解）**
 > 本工具默认采用 **`--profile core`（核心包）**，**不是盲目全盘打包**：
@@ -45,7 +45,7 @@ python3 /tmp/muse-backup-kit/muse-backup/scripts/restore_muse.py --backup ./muse
   * 内置 **`restore_muse.py --backup <zip> --drill`** 一键空目录恢复演练：在隔离临时空目录中真实还原并做写入后 SHA-256 逐文件校验，演练完自动清理。
 * **严格隐私与全通道统一秘密扫描（含审计级白名单）**：
   * 每文件 SHA-256 校验 + `STATE_INVENTORY.json` / `RESTORE_NOTE.md` / `tools/restore_muse.py` / `HANDOVER.md` 全量哈希校验（明确区分 payload 与附加文件计数）+ **全包未登记条目拒绝**（根目录多塞文件、`../` 路径穿越、`/abs` 绝对路径、反斜杠、重复条目、符号链接在 `--verify-only` 即直接拒绝）。
-  * **全通道统一扫描引擎（`secret_scanner.py`）**：正文文本、二进制字节、**文件名/路径**、`HANDOVER.md` 以及 **`STATE_INVENTORY.json` / `RESTORE_NOTE.md` 中的 Space `purpose`、`cron.d` 预览与 `crontab`** 全部复用同一套主扫描器（先全量扫描再截断），覆盖 `aws_secret_access_key` 等复合全名环境变量/JSON 键值对、云/AI/Git/npm/PyPI/SendGrid Token、`Bearer`/JWT/URL 凭证/Cookie/中文密钥，采用**重叠 span 并集遮罩**确保零尾巴残留；`strict` 模式下任一通道命中即中止（退出码 2），`redact` 模式自动脱敏或隔离含秘密的二进制/文件名并告警。
+  * **全通道统一扫描引擎（`secret_scanner.py` + `secret_rules.json` 数据表驱动）**：正文文本、二进制字节、**文件名/路径**、`HANDOVER.md` 以及 **`STATE_INVENTORY.json` / `RESTORE_NOTE.md` 中的 Space `purpose`、`cron.d` 预览与 `crontab`** 全部复用同一套主扫描器（先全量扫描再截断）；采用**后缀表驱动**（命中 `account_key`/`storage_key`/`service_role_key`/`connection_string`/`access_key`/`secret`/`token`/`password` 等危险后缀且达赋值阈值，任意前缀如 `azure_`/`gcp_`/`supabase_`/`db_` 均自动拦截）、**独立分号连接串内嵌规则**（`AccountKey=`/`SharedAccessKey=`/`Password=`/`Pwd=`）、**厂商前缀数据表**（`sb_secret_`、`ghp_`、`sk-ant-`、`AKIA`/`ASIA`、`npm_` 等，新增厂商只加一行数据）以及启动期规则表自检（无重复、无被短后缀吞掉的死规则）；配合**重叠 span 并集遮罩**确保零尾巴残留。
   * **`strict` 误报白名单机制（防源内绕过与漂移）**：推荐由操作者传入外部 `--secret-allowlist /tmp/allowlist.json`（`path_lines` **强制要求 12–64 位 `line_sha256`** 内容指纹防行号漂移，完整相对路径 glob 不匹配裸文件名）或 `--allow-secret-path "path:RULE1,RULE2"`；源目录内的行内注释 `muse-backup: allow-secret[RULE]`（严格限定单规则、绝不静默降级为整行）与 `.muse-backup-allowlist.json` **默认不信任**（需显式 `--trust-source-exemptions`），且 `.muse-backup-allowlist.json` 本身不入包；所有豁免均在 `warnings[]`、清单与 `strict` 中止输出中醒目点名。
   * 空包保护（0 文件拒绝，退出码 3）、`strict` 单层拒绝（退出码 5，确为单层可加 `--allow-flat`）、0 core 文件告警、超大文件（>25MB）显式点名、cron 及归档定义中的 UUID 旧标识全范围迁移告警、Spaces 主数据库与 WAL/SHM 旁路文件分离统计、`avatars/` 目录与清单 1:1 对齐；快照文件名带 UTC `Z` 标记（`muse-backup-YYYYMMDD-HHMMSSZ.zip`），同秒重跑自动追加 `-01` 序号防覆盖。
   * 每个备份包**离线自包含**内嵌 `tools/restore_muse.py`，并支持 `--handover HANDOVER.md`（实质内容校验：1 个标题最多只算 1 节且每节需 ≥20 字有效正文，单传 `--handover` 时拒绝空壳并告警缺节，加 `--require-handover` 时对任何缺失或 invalid 均中止退出码 4；恢复时自动将 `HANDOVER.md` 落盘到目标根目录）。
@@ -64,6 +64,12 @@ python3 /tmp/muse-backup-kit/muse-backup/scripts/restore_muse.py --backup ./muse
 muse-backup-kit/
 ├── README.md
 ├── LICENSE
+├── tests/
+│   └── frozen_v1/                     # 冻结同卷回归集 v1（固定种子 + 全包明文扫描 + R20 手动评分模板）
+│       ├── run_frozen_v1.py           # 一条命令输出 F37/S48/D24/Q20/N10 与 X 探索项分数表
+│       ├── fixture_gen.py             # 固定种子（SEED=20261211）确定性夹具生成器
+│       ├── R20_MANUAL_RUBRIC.md       # 真实数据 R20 语义恢复手动流程与判分表模板
+│       └── README.md
 └── muse-backup/                       # 可直接安装的 Skill 目录（目录名与 SKILL.md 的 name 一致）
     ├── SKILL.md                       # Skill 主指令（核心包提醒 + 默认本地 zip + 必做恢复演练）
     ├── references/
@@ -74,7 +80,8 @@ muse-backup-kit/
     │   ├── backup-config.example.json    # 可选的持久化偏好配置模板
     │   └── secret-allowlist.example.json # 审计级秘密扫描白名单模板
     └── scripts/
-        ├── secret_scanner.py          # 统一秘密扫描引擎（正文/二进制/文件名/清单预览，重叠并集遮罩）
+        ├── secret_rules.json          # 数据表驱动的厂商前缀、复合危险后缀与连接串密钥规则表
+        ├── secret_scanner.py          # 统一秘密扫描引擎（含规则表启动自检与重叠并集遮罩）
         ├── discover_muse.py           # 识别 Muse 双层路径、区分核心包与可选区
         ├── inventory_runtime.py       # 盘点 Spaces / app.db / custom-connectors / cron / 头像（复用主扫描器）
         ├── backup_muse.py             # 默认 dry-run 预览，--execute 执行脱敏打包与清单生成
@@ -126,8 +133,12 @@ python3 muse-backup/scripts/restore_muse.py --backup ./backups/muse-backup-20261
 
 ---
 
-## 运行自测
+## 运行自测与冻结同卷回归
 
 ```bash
+# 1. 端到端功能测试套件
 python3 muse-backup/scripts/test_skill.py
+
+# 2. 冻结同卷回归集 v1（固定种子 + 全包明文扫描，一条命令输出可比分数表）
+python3 tests/frozen_v1/run_frozen_v1.py
 ```

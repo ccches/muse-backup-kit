@@ -60,7 +60,7 @@ from secret_scanner import (  # noqa: E402
     scan_path_secrets,
 )
 
-SCHEMA_VERSION = "1.9.0"
+SCHEMA_VERSION = "1.10.0"
 REPO_URL = "https://github.com/ccches/muse-backup-kit"
 
 CRON_ARCHIVE_PATH_HINTS = (
